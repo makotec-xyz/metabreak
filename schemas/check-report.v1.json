@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metabreak.gg/schemas/check-report.v1.json",
+  "title": "Metabreak Check Report v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "generated_at",
+    "game",
+    "players",
+    "budget",
+    "summary",
+    "determinism",
+    "telemetry_disclaimer",
+    "seat_telemetry",
+    "failures",
+    "hunt"
+  ],
+  "properties": {
+    "schema_version": { "const": "check-report.v1" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "game": { "type": "string", "minLength": 1 },
+    "adapter_path": { "type": "string" },
+    "players": { "type": "integer", "minimum": 1 },
+    "budget": {
+      "type": "object",
+      "required": ["max_games", "max_seconds", "max_steps", "seed_start"],
+      "properties": {
+        "max_games": { "type": "integer", "minimum": 1 },
+        "max_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "max_steps": { "type": "integer", "minimum": 1 },
+        "seed_start": { "type": "integer" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "games_completed",
+        "total_steps",
+        "elapsed_ms",
+        "steps_per_sec",
+        "failure_count",
+        "unique_failure_kinds",
+        "stall_count",
+        "avg_steps",
+        "p95_steps",
+        "breaks_hunted"
+      ],
+      "properties": {
+        "games_completed": { "type": "integer", "minimum": 0 },
+        "total_steps": { "type": "integer", "minimum": 0 },
+        "elapsed_ms": { "type": "number", "minimum": 0 },
+        "steps_per_sec": { "type": "number", "minimum": 0 },
+        "failure_count": { "type": "integer", "minimum": 0 },
+        "unique_failure_kinds": { "type": "integer", "minimum": 0 },
+        "stall_count": { "type": "integer", "minimum": 0 },
+        "avg_steps": { "type": "number", "minimum": 0 },
+        "p95_steps": { "type": "number", "minimum": 0 },
+        "breaks_hunted": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "determinism": {
+      "type": "object",
+      "required": ["checked_games", "passed", "mismatches"],
+      "properties": {
+        "checked_games": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "boolean" },
+        "mismatches": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "telemetry_disclaimer": {
+      "const": "random-play telemetry — not a strategic balance verdict"
+    },
+    "seat_telemetry": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["seat", "wins", "decided_games", "win_rate", "ci_95", "ci_method", "insufficient_evidence"],
+        "properties": {
+          "seat": { "type": "integer", "minimum": 0 },
+          "wins": { "type": "number", "minimum": 0 },
+          "decided_games": { "type": "integer", "minimum": 0 },
+          "win_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+          "ci_95": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "ci_method": { "const": "wilson_95" },
+          "insufficient_evidence": { "type": "boolean" }
+        }
+      }
+    },
+    "failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "message", "seed", "original_steps", "shrunk_steps", "actions", "trace_file"],
+        "properties": {
+          "id": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "exception",
+              "empty_legal_non_terminal",
+              "invalid_actor",
+              "invalid_outcome",
+              "non_deterministic",
+              "stall_limit"
+            ]
+          },
+          "message": { "type": "string" },
+          "seed": { "type": "integer" },
+          "original_steps": { "type": "integer", "minimum": 0 },
+          "shrunk_steps": { "type": "integer", "minimum": 0 },
+          "actions": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+          "trace_file": { "type": "string" }
+        }
+      }
+    },
+    "hunt": {
+      "type": ["object", "null"],
+      "properties": {
+        "elapsed_ms": { "type": "number", "minimum": 0 },
+        "episodes_evaluated": { "type": "integer", "minimum": 0 },
+        "fastest_win": { "type": ["object", "null"] },
+        "max_score": { "type": ["object", "null"] },
+        "cycle": { "type": ["object", "null"] },
+        "unseen_actions": { "type": ["object", "null"] }
+      }
+    }
+  }
+}

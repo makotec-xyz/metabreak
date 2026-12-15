@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.metabreak/
+metabreak-out/
+*.log
+.DS_Store
