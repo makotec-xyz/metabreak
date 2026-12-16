@@ -1,0 +1,186 @@
+{
+  "schema_version": "real-games-benchmark.v1",
+  "generated_date": "2026-12-16",
+  "metabreak_commit_base": "39e6377",
+  "games": [
+    {
+      "game": "chess.js (Real 2P FIDE Chess)",
+      "source": "npm:chess.js (MIT)",
+      "language": "TypeScript / JS",
+      "transport": "in-process LocalEpisodeExecutor",
+      "players": 2,
+      "adapter_path": "benchmarks/adapters/chess-js.adapter.ts",
+      "adapter_loc": 82,
+      "integration_minutes": 4,
+      "check": {
+        "games": 40,
+        "max_steps": 120,
+        "steps_per_sec": 4679,
+        "determinism_passed": true,
+        "determinism_checked": 10,
+        "stall_count": 37,
+        "stall_rate": 0.925,
+        "failure_count": 37
+      },
+      "hunt": {
+        "mode": "cooperative_bound",
+        "episodes": 128,
+        "elapsed_ms": 2062.15,
+        "cycle": {
+          "found": true,
+          "start_step": 50,
+          "end_step": 54,
+          "loop_len": 4,
+          "seed": 41
+        },
+        "fastest_win": {
+          "found": true,
+          "steps": 17,
+          "score": 183,
+          "seed": 41
+        },
+        "max_score": {
+          "found": true,
+          "score": 183,
+          "steps": 17,
+          "seed": 41
+        }
+      },
+      "key_findings": [
+        "Caught 92.5% random-play stall rate under max_steps=120.",
+        "Hunted a 4-ply board repetition cycle (step 50 -> 54) via cycleKey projection.",
+        "Hunted a 17-ply cooperative checkmate (score=183) in 2.06s."
+      ]
+    },
+    {
+      "game": "reversi (Real 2P Othello)",
+      "source": "npm:reversi (MIT)",
+      "language": "TypeScript / JS",
+      "transport": "in-process LocalEpisodeExecutor",
+      "players": 2,
+      "adapter_path": "benchmarks/adapters/reversi-js.adapter.ts",
+      "adapter_loc": 80,
+      "integration_minutes": 5,
+      "check": {
+        "games": 120,
+        "max_steps": 80,
+        "steps_per_sec": 37457,
+        "determinism_passed": true,
+        "determinism_checked": 10,
+        "stall_count": 0,
+        "stall_rate": 0.0,
+        "failure_count": 0
+      },
+      "hunt": {
+        "mode": "vs_random",
+        "episodes": 1424,
+        "elapsed_ms": 2003.99,
+        "cycle": { "found": false },
+        "fastest_win": {
+          "found": true,
+          "steps": 58,
+          "score": 41,
+          "seed": 294
+        },
+        "max_score": {
+          "found": true,
+          "score": 57,
+          "steps": 60,
+          "seed": 294
+        }
+      },
+      "key_findings": [
+        "37,457 steps/s in-process JS; 0 failures, 0% stalls, 10/10 determinism PASS.",
+        "Hunted a 58-step win (score=41) and a 57-disc blowout (out of 64) in 2.00s.",
+        "Random-play seat telemetry balanced: Seat 0 46.7% [38.0%, 55.6%] vs Seat 1 45.0% [36.4%, 53.9%] (n=120)."
+      ]
+    },
+    {
+      "game": "splendor-puffer (Real 2P C99 Splendor)",
+      "source": "splendor-puffer (C99 PufferLib Ocean env)",
+      "language": "Python + C99",
+      "transport": "Protocol v1 TCP/NDJSON (workers/python/metabreak_worker.py)",
+      "players": 2,
+      "adapter_path": "benchmarks/adapters/splendor_puffer_adapter.py",
+      "adapter_loc": 91,
+      "integration_minutes": 6,
+      "check": {
+        "games": 120,
+        "max_steps": 260,
+        "steps_per_sec": 11719,
+        "determinism_passed": true,
+        "determinism_checked": 10,
+        "stall_count": 0,
+        "stall_rate": 0.0,
+        "failure_count": 0
+      },
+      "hunt": {
+        "mode": "vs_random",
+        "episodes": 752,
+        "elapsed_ms": 2032.49,
+        "cycle": { "found": false },
+        "fastest_win": {
+          "found": true,
+          "steps": 67,
+          "score": 16,
+          "seed": 166
+        },
+        "max_score": {
+          "found": true,
+          "score": 22,
+          "steps": 120,
+          "seed": 162
+        }
+      },
+      "key_findings": [
+        "11,719 steps/s over Python Protocol v1 loopback TCP; 0 failures, 0% stalls, 10/10 determinism PASS.",
+        "Hunted a 67-step win (16 VP) and a 22-VP max-score game against random play in 2.03s.",
+        "Random-play telemetry: Seat 0 45.0% [36.4%, 53.9%] vs Seat 1 54.2% [45.3%, 62.8%] (n=120)."
+      ]
+    },
+    {
+      "game": "archia (Real 4P C99 Hex Wargame)",
+      "source": "archia/rl/env (C99 PufferLib Ocean env)",
+      "language": "Python + C99",
+      "transport": "Protocol v1 TCP/NDJSON (workers/python/metabreak_worker.py)",
+      "players": 4,
+      "adapter_path": "benchmarks/adapters/archia_c99_adapter.py",
+      "adapter_loc": 93,
+      "integration_minutes": 6,
+      "check": {
+        "games": 64,
+        "max_steps": 260,
+        "steps_per_sec": 7972,
+        "determinism_passed": false,
+        "determinism_checked": 10,
+        "determinism_mismatches": 9,
+        "stall_count": 0,
+        "stall_rate": 0.0,
+        "failure_count": 9
+      },
+      "hunt": {
+        "mode": "vs_random",
+        "episodes": 736,
+        "elapsed_ms": 2032.96,
+        "cycle": { "found": false },
+        "fastest_win": {
+          "found": true,
+          "steps": 108,
+          "score": 3,
+          "seed": 250
+        },
+        "max_score": {
+          "found": true,
+          "score": 12,
+          "steps": 137,
+          "seed": 93
+        }
+      },
+      "key_findings": [
+        "REAL BUG CAUGHT & REPRODUCED: Metabreak immediately detected 9/10 determinism mismatches in archia's C99 reset_game_with_seed() path (initial canonical state diverged after prior games, 100% reproduced via `metabreak replay`).",
+        "7,972 steps/s over Python Protocol v1 TCP for full 4P 37-hex asymmetric wargame (1,036-dim obs, 86 actions).",
+        "Hunted a 108-step win and a 12-VP max-score game in 2.03s."
+      ]
+    }
+  ]
+}
