@@ -1,6 +1,6 @@
 # Metabreak CLI
 
-Zero-dependency adversarial **check**, **generational existence-proof hunting**, **strict semantic replay**, and **cross-runtime differential parity** for `1..N` player sequential strategy games (TypeScript / Node.js >= 22.6).
+Zero-dependency adversarial **check**, **generational existence-proof hunting**, **strict semantic replay**, and **cross-runtime differential parity** for `1..N` player sequential strategy games (TypeScript / Node.js >= 22.18.0).
 
 **Website:** [metabreak.dev](https://metabreak.dev)
 
