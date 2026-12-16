@@ -644,3 +644,35 @@ test("P0.1 Package Hygiene: npm pack --dry-run contains zero binaries, zero __py
     assert.ok(!content.includes("/home/"), `local /home/ path leaked in packed file: ${p}`);
   }
 });
+
+test("Kino Polish: `metabreak demo` works from any cwd and emits 1200x630 Direction B Tactical Receipt", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metabreak-demo-e2e-"));
+  const cliPath = path.resolve("dist", "cli.js");
+  const outDir = path.join(tmpDir, "demo-out");
+  try {
+    // Run from os.tmpdir() (zero repo checkout required!)
+    const out = execFileSync("node", [cliPath, "demo", "--out", outDir], {
+      cwd: tmpDir,
+      encoding: "utf8",
+    });
+    assert.match(out, /\[cycle\]/);
+    assert.match(out, /\[fastest_win:solo\]/);
+    assert.match(out, /status: REPRODUCED/);
+
+    const svg = fs.readFileSync(path.join(outDir, "balance-card.svg"), "utf8");
+    assert.match(svg, /width="1200" height="630"/);
+    assert.match(svg, /#0b0e13/);
+    assert.match(svg, /#f26457/);
+    assert.match(svg, /BREAKS FOUND/);
+    assert.match(svg, /Infinite cycle in 2 steps/);
+    assert.match(svg, /metabreak\.dev · npx metabreak demo/);
+
+    const html = fs.readFileSync(path.join(outDir, "balance-card.html"), "utf8");
+    assert.match(html, /#0b0e13/);
+    assert.match(html, /studios#waitlist/);
+    assert.match(html, /500 KiB/);
+    assert.ok(!html.includes("insufficient_evidence"), "1P card must not show raw insufficient_evidence enum noise");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

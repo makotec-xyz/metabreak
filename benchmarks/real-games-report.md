@@ -14,7 +14,7 @@ To prove Metabreak works out-of-the-box on real strategy engines we did **not** 
 ## Key Takeaways
 
 1. **80–93 LOC per real game (~4–6 min integration):** Every engine — from FIDE Chess and Othello to 2P C99 Splendor and a 4P 37-hex wargame — wrapped cleanly into `PortableAdapter` with zero engine modifications.
-2. **Real bugs caught immediately:** On `archia` (a 2,400-LOC C99 engine already used for 63.9M-step RL runs), Metabreak's back-to-back determinism verifier caught a genuine cross-episode state leak on `seed=1` and produced a self-contained `ExactTrace v2` that reproduced `status: REPRODUCED` on replay.
+2. **Real bugs caught immediately:** On `archia` (a 2,400-LOC C99 engine already used for 63.9M-step RL runs), Metabreak's back-to-back determinism verifier caught a genuine cross-episode state leak on `seed=1` (stale `pending_bld` in `archia.h`) and produced an `ExactTrace v2` that reproduced `status: REPRODUCED` on replay.
 3. **Zero-overhead in-process JS + high-speed remote Python/C99:** Pure JS `reversi` hit `37,457 steps/s`; C99 Splendor over the Protocol v1 Python loopback TCP worker hit `11,719 steps/s` with zero framing or serialization bottlenecks.
 
 ## Reproducing Locally

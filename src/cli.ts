@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { type CheckReport, type TraceArtifact, loadAdapter } from "./adapter.js";
 import { runCheck } from "./check.js";
+import { demoDeckbuilderAdapter } from "./demo-adapter.js";
 import { diffReports } from "./diff.js";
 import {
   type EpisodeExecutor,
@@ -27,6 +28,7 @@ function printHelp(): void {
   console.log(`metabreak — Adversarial check, existence-proof hunting, replay & differential parity for 1..N strategy games
 
 Usage:
+  metabreak demo [--out DIR]                               Run bundled 1P deckbuilder demo (check + hunt + replay)
   metabreak init [file]                                    Scaffold a starter 6-method game adapter (.ts)
   metabreak check <adapter | --cmd CMD> [options]          Run invariant, determinism & random-play telemetry checks
   metabreak hunt <adapter | --cmd CMD> [options]           Generational hunt (fastest_win, max_score, cycle, coverage)
@@ -87,6 +89,9 @@ function numFlag(flags: Record<string, string | boolean>, key: string, fallback:
 }
 
 async function openTarget(spec: string): Promise<{ executor: EpisodeExecutor; label: string }> {
+  if (spec === "builtin:demo") {
+    return { executor: new LocalEpisodeExecutor(demoDeckbuilderAdapter), label: "builtin:demo" };
+  }
   if (spec.startsWith("cmd:")) {
     const cmd = spec.slice(4).trim();
     const executor = await RemoteWorkerExecutor.connect({ command: cmd });
@@ -200,6 +205,47 @@ async function main(): Promise<void> {
 
   const cmd = argv[0];
   const { positional, flags } = parseArgs(argv.slice(1));
+
+  if (cmd === "demo") {
+    const outDir = typeof flags.out === "string" ? flags.out : ".metabreak-demo";
+    const executor = new LocalEpisodeExecutor(demoDeckbuilderAdapter);
+    try {
+      const report = await runCheck(executor, {
+        adapterPath: "builtin:demo",
+        maxGames: 200,
+        maxSeconds: 2,
+        maxSteps: 120,
+        seedStart: 1,
+      });
+      report.hunt = await runHunt(executor, {
+        maxSeconds: 1,
+        maxSteps: 80,
+        seedStart: 1,
+      });
+      writeReportArtifacts(report, outDir);
+      console.log(renderTerminalSummary(report, outDir));
+
+      // Automatically replay the hunted cycle (or fastest_win) to REPRODUCED!
+      const targetFinding = report.hunt.cycle ?? report.hunt.fastest_win;
+      if (targetFinding) {
+        const tracePath = path.join(outDir, targetFinding.trace_file);
+        const trace = JSON.parse(fs.readFileSync(tracePath, "utf8")) as TraceArtifact;
+        const rep = await replayTrace(executor, trace);
+        console.log("");
+        console.log(`DEMO REPLAY · [${trace.kind}] seed=${trace.seed}`);
+        console.log(`  status: ${rep.reproduced ? "REPRODUCED" : "NOT REPRODUCED"} — ${rep.reason}`);
+        for (const step of rep.transcript) {
+          if (step.chosen_key !== undefined) {
+            console.log(`    #${String(step.step).padStart(2, "0")} seat=${step.actor} key=${step.chosen_key}`);
+          }
+        }
+      }
+      console.log(`\nOpen ${outDir}/balance-card.svg or ${outDir}/balance-card.html to inspect the Tactical Receipt.`);
+    } finally {
+      await executor.close();
+    }
+    return;
+  }
 
   if (cmd === "init") {
     const target = positional[0] ?? "game.adapter.ts";

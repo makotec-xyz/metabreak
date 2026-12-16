@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .metabreak/
+.metabreak-demo/
 metabreak-out/
 __pycache__/
 *.pyc

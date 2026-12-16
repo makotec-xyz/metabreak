@@ -1,6 +1,7 @@
 export * from "./adapter.js";
 export * from "./canonical.js";
 export * from "./check.js";
+export * from "./demo-adapter.js";
 export * from "./diff.js";
 export * from "./episode.js";
 export * from "./executor.js";

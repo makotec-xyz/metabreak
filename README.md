@@ -18,9 +18,20 @@ Zero-dependency adversarial **check**, **generational existence-proof hunting**,
 
 ## Quickstart
 
+Try the zero-checkout bundled demo right now (runs `check` + `hunt` + `replay` and writes a `1200×630` Tactical Receipt SVG/HTML card):
+
+```bash
+npx metabreak demo
+```
+
+Or run locally from source:
+
 ```bash
 npm install
 npm run build
+
+# 0. Run the zero-checkout demo (check + hunt + cycle replay)
+node dist/cli.js demo
 
 # 1. Run invariant, determinism & random-play telemetry checks
 node dist/cli.js check examples/broken-deckbuilder.ts
