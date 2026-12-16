@@ -457,3 +457,113 @@ test("Astra Audit Regressions: P0-1, P0-3, P0-4, P1-3, P1-4, P1-5, P1-11, P1-12"
   // P1-12: verifyWorker rejects unknown mode
   await assert.rejects(() => verifyWorker("echo hi", "bogus" as any), /Invalid verify-worker mode/);
 });
+
+test("Final 6 Astra Fixes: P0-1 winners mismatch, P1-2a null transcript, P1-7 2-cycle parity, P1-11 strict steps, P1-4 >2^53 float", async () => {
+  const req = {
+    request_id: "r2",
+    seed: 1,
+    max_steps: 10,
+    policy_mode: "random" as const,
+    evidence_level: "transcript" as const,
+  };
+  const caps = {
+    name: "Test",
+    players: 2,
+    has_action_key: true,
+    has_canonical_state: true,
+    has_cycle_key: false,
+    has_action_catalog: false,
+    randomness: "deterministic" as const,
+    protocol_version: "1",
+  };
+
+  // P0-1: contradictory winners: [1] vs outcome.winners: [0] MUST throw ProtocolError
+  assert.throws(
+    () =>
+      validateEpisodeResult(
+        {
+          request_id: "r2",
+          seed: 1,
+          status: "terminal",
+          steps: 1,
+          outcome: { scores: [10, 0], winners: [0] },
+          winners: [1],
+          decisions: [{ actor: 0, key: "a" }],
+          transcript: [{ step: 0, actor: 0, canonical_state: "s0", chosen_key: "a" }],
+          initial_canonical_state: "s0",
+          final_canonical_state: "s1",
+        },
+        req,
+        caps
+      ),
+    ProtocolError
+  );
+
+  // P1-2a: transcript: [null] MUST throw ProtocolError
+  assert.throws(
+    () =>
+      validateEpisodeResult(
+        {
+          request_id: "r2",
+          seed: 1,
+          status: "terminal",
+          steps: 1,
+          outcome: { scores: [10, 0], winners: [0] },
+          winners: [0],
+          decisions: [{ actor: 0, key: "a" }],
+          transcript: [null],
+          initial_canonical_state: "s0",
+          final_canonical_state: "s1",
+        },
+        req,
+        caps
+      ),
+    ProtocolError
+  );
+
+  // P1-7: 2-cycle alternating adapter on even maxGames: 4 MUST be caught!
+  let toggle = 0;
+  const twoCycle: CoreAdapter<{ t: number; parity: number }, string> = {
+    name: "TwoCycleNonDet",
+    players: 1,
+    reset: () => ({ t: 0, parity: toggle++ % 2 }),
+    actor: (s) => (s.t >= 1 ? null : 0),
+    legal: () => ["go"],
+    step: (s) => { s.t += 1; },
+    outcome: (s) => (s.t >= 1 ? { scores: [10], winners: s.parity === 0 ? [0] : [] } : null),
+    fingerprint: (s) => `t=${s.t}`,
+  };
+  const chkTwo = await runCheck(twoCycle, { adapterPath: "inline", maxGames: 4, determinismChecks: 4 });
+  assert.equal(chkTwo.determinism.passed, false, "2-cycle alternating adapter on even batch must fail determinism");
+  assert.ok(chkTwo.determinism.mismatches > 0);
+
+  // P1-11: cycle declaring wrong steps: 77 MUST fail replay
+  const cycRep = await replayTrace(brokenDeckbuilder, {
+    schema_version: "trace.v2",
+    game: brokenDeckbuilder.name,
+    adapter_path: "examples/broken-deckbuilder.ts",
+    kind: "cycle",
+    seed: 1,
+    decisions: [
+      { actor: 0, key: "spark_ritual" },
+      { actor: 0, key: "echo_crystal" },
+    ],
+    message: "stale steps",
+    steps: 77,
+    cycle_start_step: 0,
+    cycle_end_step: 2,
+  });
+  assert.equal(cycRep.reproduced, false, "cycle with wrong steps=77 must fail replay");
+
+  // P1-4: >2^53 float 1.0000000000000001e18 matches between TS and Python!
+  const bigFloatTs = canonicalJson(1.0000000000000001e18);
+  const bigFloatPy = execFileSync(
+    "python3",
+    [
+      "-c",
+      "import sys; sys.path.insert(0, 'workers/python'); from metabreak_worker import canonical_json; print(canonical_json(1.0000000000000001e18))",
+    ],
+    { encoding: "utf8" }
+  ).trim();
+  assert.equal(bigFloatTs, bigFloatPy, `>2^53 float mismatch: TS=${bigFloatTs} vs PY=${bigFloatPy}`);
+});

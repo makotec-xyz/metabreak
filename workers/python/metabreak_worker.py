@@ -62,10 +62,12 @@ def format_js_float(value: float) -> str:
     if value == 0.0:
         return "0"
     abs_v = abs(value)
-    if value.is_integer() and abs_v < 1e21:
+    # Only use str(int(value)) within exact 2^53 safe integer range (P1-4 fix:
+    # above 2^53, expand shortest round-trip repr(value) decimal digits so
+    # 1.0000000000000001e18 -> "1000000000000000100" matching JS!)
+    if value.is_integer() and abs_v <= 9007199254740991.0:
         return str(int(value))
     if 1e-6 <= abs_v < 1e21:
-        # Exact shortest decimal representation in fixed notation
         s = format(Decimal(repr(value)), "f")
         if "." in s:
             s = s.rstrip("0").rstrip(".")
@@ -683,23 +685,36 @@ def main() -> None:
     if not ready_line:
         sock.close()
         return
-    ready_msg = json.loads(ready_line)
-    if ready_msg.get("type") != "ready":
+    try:
+        ready_msg = json.loads(ready_line)
+    except json.JSONDecodeError:
+        send({"type": "error", "message": "Malformed JSON in ready handshake."})
+        sock.close()
+        return
+    if not isinstance(ready_msg, dict) or ready_msg.get("type") != "ready":
+        send({"type": "error", "message": "Handshake ready message must be a JSON object with type='ready'."})
         sock.close()
         return
 
-    cancelled_batches: set[str] = set()
+    active_batch_id: str | None = None
+    active_cancelled = False
     pending_msgs: list[dict[str, Any]] = []
 
     def poll_control() -> None:
+        nonlocal active_cancelled
         while True:
             line = read_line(blocking=False)
             if line is None or line == "":
                 break
             m = json.loads(line)
-            if isinstance(m, dict) and m.get("type") == "cancel" and isinstance(m.get("batch_id"), str):
-                cancelled_batches.add(m["batch_id"])
-            elif isinstance(m, dict):
+            if not isinstance(m, dict):
+                send({"type": "error", "message": "Inbound message must be a JSON object."})
+                raise RuntimeError("Non-object inbound message")
+            if m.get("type") == "cancel":
+                # P2 fix: ignore late/unknown cancel IDs so they cannot poison future batches
+                if active_batch_id is not None and m.get("batch_id") == active_batch_id:
+                    active_cancelled = True
+            else:
                 pending_msgs.append(m)
 
     try:
@@ -720,9 +735,8 @@ def main() -> None:
             if mtype == "shutdown":
                 break
             elif mtype == "cancel":
-                bid = msg.get("batch_id")
-                if isinstance(bid, str):
-                    cancelled_batches.add(bid)
+                # No active batch right now; ignore late cancel
+                continue
             elif mtype == "rng_test":
                 vectors = []
                 for s in msg.get("seeds", []):
@@ -739,23 +753,25 @@ def main() -> None:
                     })
                 send({"type": "rng_test_result", "vectors": vectors})
             elif mtype == "run_batch":
-                batch_id = msg["batch_id"]
+                active_batch_id = msg["batch_id"]
+                active_cancelled = False
                 reqs = msg["requests"]
-                was_cancelled = False
                 for r in reqs:
                     poll_control()
-                    if batch_id in cancelled_batches:
-                        was_cancelled = True
+                    if active_cancelled:
                         break
                     res = run_canonical_episode(adapter, r)
                     send({
                         "type": "episode_result",
-                        "batch_id": batch_id,
+                        "batch_id": active_batch_id,
                         "request_id": r["request_id"],
                         "result": res,
                     })
-                cancelled_batches.discard(batch_id)
-                send({"type": "batch_done", "batch_id": batch_id, "cancelled": was_cancelled})
+                finished_id = active_batch_id
+                was_cancelled = active_cancelled
+                active_batch_id = None
+                active_cancelled = False
+                send({"type": "batch_done", "batch_id": finished_id, "cancelled": was_cancelled})
     finally:
         sock.close()
 

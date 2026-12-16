@@ -104,7 +104,7 @@ export async function replayTrace(
       transcript: res.transcript ?? [],
     };
 
-    // P1-11: non_deterministic requires running twice and proving divergence!
+    // P1-11: non_deterministic requires running twice, proving divergence, and no stale trailing illegal keys!
     if (trace.kind === "non_deterministic") {
       const res2 = await runSingleReplay(
         executor,
@@ -112,6 +112,33 @@ export async function replayTrace(
         maxSteps,
         `replay-nondet2-s${trace.seed}`
       );
+      const exactKeyErr1 =
+        res.status === "incomplete" &&
+        (res.failure?.signature === "exact_key_illegal|step" ||
+          res.failure?.signature === "exact_actor_mismatch|step");
+      const exactKeyErr2 =
+        res2.status === "incomplete" &&
+        (res2.failure?.signature === "exact_key_illegal|step" ||
+          res2.failure?.signature === "exact_actor_mismatch|step");
+      const trailingUnused =
+        trace.decisions.length > Math.max(res.steps, res2.steps);
+      if (exactKeyErr1 && exactKeyErr2) {
+        return {
+          ...base,
+          reproduced: false,
+          reason: `Trace decisions failed exact resolution on both runs: ${res.failure?.message ?? ""}`,
+        };
+      }
+      if (trailingUnused) {
+        return {
+          ...base,
+          reproduced: false,
+          reason: `Trace has trailing unconsumed decisions (${trace.decisions.length} > max executed steps ${Math.max(
+            res.steps,
+            res2.steps
+          )}).`,
+        };
+      }
       const diverged = runsDiffer(res, res2);
       return {
         ...base,
@@ -143,14 +170,15 @@ export async function replayTrace(
           res.cycle.start_step === trace.cycle_start_step;
         const endOk =
           trace.cycle_end_step === undefined || res.cycle.end_step === trace.cycle_end_step;
-        const consumedOk = res.steps === trace.decisions.length;
+        const consumedOk =
+          res.steps === trace.steps && res.steps === trace.decisions.length;
         const ok = keyOk && startOk && endOk && consumedOk;
         return {
           ...base,
           reproduced: ok,
           reason: ok
             ? `Cycle reproduced: cycleKey ${res.cycle.cycle_key} repeated at step ${res.cycle.start_step} -> ${res.cycle.end_step}.`
-            : `Cycle mismatch (got key=${res.cycle.cycle_key} ${res.cycle.start_step}->${res.cycle.end_step}, steps=${res.steps}/${trace.decisions.length}).`,
+            : `Cycle mismatch (got key=${res.cycle.cycle_key} ${res.cycle.start_step}->${res.cycle.end_step}, steps=${res.steps}/${trace.steps}, decisions=${trace.decisions.length}).`,
         };
       }
       return {
@@ -212,13 +240,14 @@ export async function replayTrace(
         trace.steps > 0 &&
         res.status === "failure" &&
         res.failure?.kind === "stall_limit" &&
-        res.steps >= trace.steps;
+        res.steps === trace.steps &&
+        res.steps === trace.decisions.length;
       return {
         ...base,
         reproduced: ok,
         reason: ok
           ? `Stall reproduced: non-terminal after ${res.steps} steps.`
-          : `Stall NOT reproduced (status=${res.status}, steps=${res.steps}, expected >=${trace.steps} > 0).`,
+          : `Stall NOT reproduced (status=${res.status}, steps=${res.steps}/${trace.steps}, decisions=${trace.decisions.length}).`,
       };
     }
 
@@ -226,13 +255,15 @@ export async function replayTrace(
       const kindOk = res.failure.kind === trace.kind;
       const sigOk =
         !trace.failure_signature || res.failure.signature === trace.failure_signature;
-      const ok = kindOk && sigOk;
+      const stepOk =
+        res.steps === trace.steps && trace.decisions.length <= res.steps;
+      const ok = kindOk && sigOk && stepOk;
       return {
         ...base,
         reproduced: ok,
         reason: ok
           ? `Failure [${res.failure.kind}] reproduced: ${res.failure.message}`
-          : `Failure mismatch: got ${res.failure.kind} (${res.failure.signature}), expected ${trace.kind} (${trace.failure_signature ?? "any"}).`,
+          : `Failure mismatch: got ${res.failure.kind}@${res.steps} (${res.failure.signature}), expected ${trace.kind}@${trace.steps} (decisions=${trace.decisions.length}).`,
       };
     }
 

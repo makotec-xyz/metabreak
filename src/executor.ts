@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import net from "node:net";
 import type { FailureKind, PortableAdapter, RandomnessMode } from "./adapter.js";
-import { runCanonicalEpisode, validateOutcome } from "./episode.js";
+import { deriveWinners, runCanonicalEpisode, validateOutcome } from "./episode.js";
 import {
   type EpisodeExecutionResult,
   type EpisodeRequest,
@@ -91,12 +91,31 @@ export function validateEpisodeResult(
   }
 
   if (r.status === "terminal") {
-    const outErr = validateOutcome(r.outcome as EpisodeExecutionResult["outcome"], caps.players);
-    if (outErr) {
-      throw new ProtocolError(`Terminal result has invalid outcome: ${outErr}`);
+    const out = r.outcome as EpisodeExecutionResult["outcome"];
+    const outErr = validateOutcome(out, caps.players);
+    if (outErr || !out) {
+      throw new ProtocolError(`Terminal result has invalid outcome: ${outErr ?? "null"}`);
     }
-  } else if (r.outcome !== null && r.outcome !== undefined) {
-    throw new ProtocolError(`Non-terminal result (${r.status}) must have null outcome.`);
+    // P0-1 fix: result.winners MUST equal deriveWinners(result.outcome) element-by-element!
+    const expectedWinners = deriveWinners(out, caps.players);
+    const gotWinners = r.winners as number[];
+    if (
+      gotWinners.length !== expectedWinners.length ||
+      gotWinners.some((w, idx) => w !== expectedWinners[idx])
+    ) {
+      throw new ProtocolError(
+        `Result winners=${JSON.stringify(gotWinners)} contradicts deriveWinners(outcome)=${JSON.stringify(
+          expectedWinners
+        )} for "${req.request_id}".`
+      );
+    }
+  } else {
+    if (r.outcome !== null && r.outcome !== undefined) {
+      throw new ProtocolError(`Non-terminal result (${r.status}) must have null outcome.`);
+    }
+    if ((r.winners as number[]).length !== 0) {
+      throw new ProtocolError(`Non-terminal result (${r.status}) must have empty winners[].`);
+    }
   }
 
   if (r.status === "failure") {
@@ -123,8 +142,11 @@ export function validateEpisodeResult(
       if (
         !d ||
         typeof d !== "object" ||
+        Array.isArray(d) ||
         typeof (d as Record<string, unknown>).actor !== "number" ||
         !Number.isInteger((d as Record<string, unknown>).actor) ||
+        ((d as Record<string, unknown>).actor as number) < 0 ||
+        ((d as Record<string, unknown>).actor as number) >= caps.players ||
         typeof (d as Record<string, unknown>).key !== "string" ||
         ((d as Record<string, unknown>).key as string).length === 0
       ) {
@@ -147,6 +169,38 @@ export function validateEpisodeResult(
       throw new ProtocolError(
         `Result "${req.request_id}" missing required transcript/canonical states for evidence_level="${req.evidence_level}".`
       );
+    }
+    // P1-2a fix: validate every nested transcript entry!
+    for (let i = 0; i < r.transcript.length; i++) {
+      const ev = r.transcript[i] as Record<string, unknown> | null;
+      if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+        throw new ProtocolError(`Result "${req.request_id}" has non-object transcript[${i}].`);
+      }
+      if (typeof ev.step !== "number" || !Number.isInteger(ev.step) || ev.step < 0) {
+        throw new ProtocolError(`Result "${req.request_id}" has invalid transcript[${i}].step.`);
+      }
+      if (
+        ev.actor !== null &&
+        (typeof ev.actor !== "number" || !Number.isInteger(ev.actor) || ev.actor < 0 || ev.actor >= caps.players)
+      ) {
+        throw new ProtocolError(`Result "${req.request_id}" has invalid transcript[${i}].actor.`);
+      }
+      if (typeof ev.canonical_state !== "string") {
+        throw new ProtocolError(`Result "${req.request_id}" missing string transcript[${i}].canonical_state.`);
+      }
+      if (ev.chosen_key !== undefined && (typeof ev.chosen_key !== "string" || ev.chosen_key.length === 0)) {
+        throw new ProtocolError(`Result "${req.request_id}" has invalid transcript[${i}].chosen_key.`);
+      }
+      if (req.evidence_level === "canonical_debug" && ev.actor !== null) {
+        if (
+          !Array.isArray(ev.sorted_legal_keys) ||
+          ev.sorted_legal_keys.some((k) => typeof k !== "string" || k.length === 0)
+        ) {
+          throw new ProtocolError(
+            `Result "${req.request_id}" missing valid sorted_legal_keys[] at transcript[${i}].`
+          );
+        }
+      }
     }
   }
 

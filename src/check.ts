@@ -305,8 +305,18 @@ export async function runCheck(
 
         if (isDetEligible && ep.decisions) {
           detChecked++;
-          const replayRes = await runOne(executor, {
-            request_id: `det-${ep.seed}`,
+          // P1-7 fix: run TWO consecutive back-to-back replays so 2-cycle alternating
+          // adapters are caught regardless of even/odd batch size!
+          const replayRes1 = await runOne(executor, {
+            request_id: `det1-${ep.seed}`,
+            seed: ep.seed,
+            max_steps: maxSteps,
+            policy_mode: "exact_decisions",
+            evidence_level: "transcript",
+            decisions: ep.decisions,
+          });
+          const replayRes2 = await runOne(executor, {
+            request_id: `det2-${ep.seed}`,
             seed: ep.seed,
             max_steps: maxSteps,
             policy_mode: "exact_decisions",
@@ -314,7 +324,8 @@ export async function runCheck(
             decisions: ep.decisions,
           });
 
-          const cmp = transcriptsMatchCanonical(ep, replayRes);
+          const cmp1 = transcriptsMatchCanonical(ep, replayRes1);
+          const cmp = cmp1.ok ? transcriptsMatchCanonical(replayRes1, replayRes2) : cmp1;
           if (!cmp.ok) {
             detMismatches++;
             totalFailures++;
