@@ -30,7 +30,7 @@ Usage:
   metabreak init [file]                                    Scaffold a starter 6-method game adapter (.ts)
   metabreak check <adapter | --cmd CMD> [options]          Run invariant, determinism & random-play telemetry checks
   metabreak hunt <adapter | --cmd CMD> [options]           Generational hunt (fastest_win, max_score, cycle, coverage)
-  metabreak replay <trace.json> [options]                  Deterministically replay an ExactTrace v2 file
+  metabreak replay <trace.json> --adapter <P> | --cmd <C>  Deterministically replay an ExactTrace v2 file
   metabreak diff <base.json> <head.json> [options]         Compare two check-report.v1.json files
   metabreak parity --authoritative <T> --accelerator <T>   Differential parity check (supports file paths or cmd:...)
   metabreak verify-worker --cmd <CMD> [options]            Certify an external worker (protocol + fixture modes)
@@ -274,14 +274,23 @@ async function main(): Promise<void> {
 
   if (cmd === "replay") {
     const tracePath = positional[0];
-    if (!tracePath) throw new Error("Usage: metabreak replay <trace.json> [--adapter PATH | --cmd CMD]");
-    const raw = JSON.parse(fs.readFileSync(path.resolve(tracePath), "utf8")) as TraceArtifact;
+    if (!tracePath) {
+      throw new Error("Usage: metabreak replay <trace.json> --adapter <PATH> | --cmd <CMD>");
+    }
+    // P0.2 security lock: NEVER auto-execute untrusted `adapter_path` from a trace JSON!
+    // Require explicit trusted `--adapter` or `--cmd`; embedded `adapter_path` is display metadata only.
     const spec =
       typeof flags.cmd === "string"
         ? `cmd:${flags.cmd}`
         : typeof flags.adapter === "string"
         ? flags.adapter
-        : raw.adapter_path;
+        : null;
+    if (!spec) {
+      throw new Error(
+        "metabreak replay requires an explicit trusted --adapter <PATH> or --cmd <CMD> (embedded trace adapter_path is never auto-executed)."
+      );
+    }
+    const raw = JSON.parse(fs.readFileSync(path.resolve(tracePath), "utf8")) as TraceArtifact;
 
     const { executor } = await openTarget(spec);
     try {

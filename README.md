@@ -28,8 +28,8 @@ node dist/cli.js check examples/broken-deckbuilder.ts
 # 2. Generational hunt for fastest win, max score, and infinite state cycles
 node dist/cli.js hunt examples/broken-deckbuilder.ts --seconds 2
 
-# 3. Deterministically replay any saved ExactTrace v2 file
-node dist/cli.js replay .metabreak/traces/hunt-cycle-s1.json
+# 3. Deterministically replay any saved ExactTrace v2 file (explicit trusted --adapter or --cmd required)
+node dist/cli.js replay .metabreak/traces/hunt-cycle-s1.json --adapter examples/broken-deckbuilder.ts
 
 # 4. Certify the Python stdlib worker (Protocol + Fixture modes)
 node dist/cli.js verify-worker \

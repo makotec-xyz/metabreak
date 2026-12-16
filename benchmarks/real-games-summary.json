@@ -5,7 +5,7 @@
   "games": [
     {
       "game": "chess.js (Real 2P FIDE Chess)",
-      "source": "npm:chess.js (MIT)",
+      "source": "npm:chess.js (BSD-2-Clause)",
       "language": "TypeScript / JS",
       "transport": "in-process LocalEpisodeExecutor",
       "players": 2,
@@ -177,7 +177,7 @@
         }
       },
       "key_findings": [
-        "REAL BUG CAUGHT & REPRODUCED: Metabreak immediately detected 9/10 determinism mismatches in archia's C99 reset_game_with_seed() path (initial canonical state diverged after prior games, 100% reproduced via `metabreak replay`).",
+        "REAL BUG CAUGHT & REPRODUCED: Metabreak immediately detected 9/10 cross-episode determinism mismatches in archia's C99 reset_game_with_seed() path (stale pending_bld state in archia.h leaks across prior-episode history; reproduced via `metabreak replay` running two back-to-back executions on the same worker).",
         "7,972 steps/s over Python Protocol v1 TCP for full 4P 37-hex asymmetric wargame (1,036-dim obs, 86 actions).",
         "Hunted a 108-step win and a 12-VP max-score game in 2.03s."
       ]

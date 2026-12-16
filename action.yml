@@ -85,27 +85,40 @@ runs:
         fi
         ARGS+=(--games "$INPUT_GAMES" --seconds "$INPUT_SECONDS" --max-steps "$INPUT_MAX_STEPS" --out "$INPUT_OUT")
 
-        OUTPUT=$(node "$CLI" "${ARGS[@]}")
+        set +e
+        OUTPUT=$(node "$CLI" "${ARGS[@]}" 2>&1)
+        RUN_EXIT=$?
+        set -e
         echo "$OUTPUT"
 
         {
-          echo "### Metabreak ($INPUT_COMMAND)"
+          echo "### Metabreak ($INPUT_COMMAND) — exit $RUN_EXIT"
           echo '```text'
           echo "$OUTPUT"
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "$RUN_EXIT" -ne 0 ]; then
+          exit "$RUN_EXIT"
+        fi
 
         if [ -n "$INPUT_BASELINE_REPORT" ]; then
           DIFF_ARGS=(diff "$INPUT_BASELINE_REPORT" "$INPUT_OUT/check-report.v1.json")
           if [ "$INPUT_FAIL_ON_REGRESSION" = "true" ]; then
             DIFF_ARGS+=(--fail-on-regression)
           fi
-          DIFF_OUT=$(node "$CLI" "${DIFF_ARGS[@]}")
+          set +e
+          DIFF_OUT=$(node "$CLI" "${DIFF_ARGS[@]}" 2>&1)
+          DIFF_EXIT=$?
+          set -e
           echo "$DIFF_OUT"
           {
-            echo "#### Patch Regression Diff"
+            echo "#### Patch Regression Diff — exit $DIFF_EXIT"
             echo '```text'
             echo "$DIFF_OUT"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DIFF_EXIT" -ne 0 ]; then
+            exit "$DIFF_EXIT"
+          fi
         fi

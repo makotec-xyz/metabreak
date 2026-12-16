@@ -23,18 +23,24 @@
   "files": [
     "dist",
     "schemas",
-    "workers",
-    "examples",
+    "workers/python/*.py",
+    "workers/dotnet/*.csproj",
+    "workers/dotnet/*.cs",
+    "workers/godot/*.gd",
+    "examples/*.ts",
+    "action.yml",
     "README.md",
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.6.0"
+    "node": ">=22.18.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test test/*.test.ts"
+    "test": "npm run build && node --test test/*.test.ts",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

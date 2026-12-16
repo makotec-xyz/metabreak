@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import type { Outcome, PortableAdapter } from "../../dist/index.js";
 
 /**
- * Real-World Adapter #1: `chess.js` (MIT open-source 2P FIDE Chess engine).
+ * Real-World Adapter #1: `chess.js` (BSD-2-Clause open-source 2P FIDE Chess engine).
  * Requires `chess.js` installed (set CHESS_JS_PATH or install in /tmp/metabreak-real-games).
  */
 const chessModulePath =

@@ -304,9 +304,25 @@ test("E2E CLI: init, check, hunt, replay, diff, verify-worker, parity", () => {
     assert.ok(report.hunt?.fastest_win);
     assert.ok(report.hunt?.cycle);
 
+    // P0.2: replay WITHOUT explicit --adapter or --cmd MUST fail closed!
+    assert.throws(
+      () =>
+        execFileSync("node", [cliPath, "replay", path.join(deckOut, report.hunt!.fastest_win!.trace_file)], {
+          encoding: "utf8",
+          stdio: "pipe",
+        }),
+      "replay must reject missing --adapter / --cmd"
+    );
+
     const repOut = execFileSync(
       "node",
-      [cliPath, "replay", path.join(deckOut, report.hunt.fastest_win.trace_file)],
+      [
+        cliPath,
+        "replay",
+        path.join(deckOut, report.hunt.fastest_win.trace_file),
+        "--adapter",
+        path.join(repoRoot, "examples/broken-deckbuilder.ts"),
+      ],
       { encoding: "utf8" }
     );
     assert.match(repOut, /status: REPRODUCED/);
@@ -606,5 +622,25 @@ test("Pure-C# .NET worker passes verify-worker (Protocol + Fixture) and JS<->C# 
     assert.ok(par.divergences[0].shrunk_steps <= par.divergences[0].original_steps);
   } finally {
     await buggyWorker.close();
+  }
+});
+
+test("P0.1 Package Hygiene: npm pack --dry-run contains zero binaries, zero __pycache__, and zero /home/ strings", () => {
+  const repoRoot = path.resolve(".");
+  const raw = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  const parsed = JSON.parse(raw) as Array<{ files: Array<{ path: string; size: number }> }>;
+  assert.ok(Array.isArray(parsed) && parsed.length === 1);
+  const files = parsed[0].files;
+  assert.ok(files.length > 0, "expected packed files list");
+
+  for (const f of files) {
+    const p = f.path;
+    assert.ok(!/\.(dll|pdb|exe|so|dylib|pyc)$/i.test(p), `binary/bytecode leaked into tarball: ${p}`);
+    assert.ok(!/(^|\/)(bin|obj|__pycache__)\//i.test(p), `build dir leaked into tarball: ${p}`);
+    const content = fs.readFileSync(path.join(repoRoot, p), "utf8");
+    assert.ok(!content.includes("/home/"), `local /home/ path leaked in packed file: ${p}`);
   }
 });

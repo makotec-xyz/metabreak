@@ -21,19 +21,27 @@ export function countBreaksHunted(report: CheckReport): number {
   return count;
 }
 
+function replayTargetFlag(adapterPath: string): string {
+  if (adapterPath.startsWith("cmd:")) {
+    return `--cmd "${adapterPath.slice(4).trim()}"`;
+  }
+  return `--adapter ${adapterPath}`;
+}
+
 export function primaryReproCommand(report: CheckReport, outDir = ".metabreak"): string {
+  const target = replayTargetFlag(report.adapter_path);
   const firstFailure = report.failures[0];
   if (firstFailure) {
-    return `metabreak replay ${outDir}/${firstFailure.trace_file}`;
+    return `metabreak replay ${outDir}/${firstFailure.trace_file} ${target}`;
   }
   if (report.hunt?.cycle) {
-    return `metabreak replay ${outDir}/${report.hunt.cycle.trace_file}`;
+    return `metabreak replay ${outDir}/${report.hunt.cycle.trace_file} ${target}`;
   }
   if (report.hunt?.fastest_win) {
-    return `metabreak replay ${outDir}/${report.hunt.fastest_win.trace_file}`;
+    return `metabreak replay ${outDir}/${report.hunt.fastest_win.trace_file} ${target}`;
   }
   if (report.hunt?.max_score) {
-    return `metabreak replay ${outDir}/${report.hunt.max_score.trace_file}`;
+    return `metabreak replay ${outDir}/${report.hunt.max_score.trace_file} ${target}`;
   }
   return `metabreak check ${report.adapter_path}`;
 }
@@ -132,6 +140,8 @@ export function renderBalanceCardHtml(report: CheckReport, outDir = ".metabreak"
   const hasAlert = report.summary.failure_count > 0 || Boolean(report.hunt?.cycle);
   const repro = primaryReproCommand(report, outDir);
 
+  const target = replayTargetFlag(report.adapter_path);
+
   const failuresHtml =
     report.failures.length === 0
       ? `<div class="empty">Zero invariant or determinism failures detected in ${report.summary.games_completed} seeded games.</div>`
@@ -142,7 +152,7 @@ export function renderBalanceCardHtml(report: CheckReport, outDir = ".metabreak"
             <span class="tag alert">${esc(f.kind)}</span>
             <span class="mono">seed=${f.seed} · shrunk ${f.original_steps}→${f.shrunk_steps} steps</span>
             <div class="msg">${esc(f.message)}</div>
-            <code class="cmd">$ metabreak replay ${esc(outDir)}/${esc(f.trace_file)}</code>
+            <code class="cmd">$ metabreak replay ${esc(outDir)}/${esc(f.trace_file)} ${esc(target)}</code>
           </div>`
           )
           .join("");
@@ -155,7 +165,7 @@ export function renderBalanceCardHtml(report: CheckReport, outDir = ".metabreak"
         <span class="tag alert">cycle</span>
         <span class="mono">step ${c.cycle_start_step} → ${c.cycle_end_step} · seed=${c.seed}</span>
         <div class="msg">${esc(c.message)}</div>
-        <code class="cmd">$ metabreak replay ${esc(outDir)}/${esc(c.trace_file)}</code>
+        <code class="cmd">$ metabreak replay ${esc(outDir)}/${esc(c.trace_file)} ${esc(target)}</code>
       </div>`);
   }
   if (report.hunt?.fastest_win) {
@@ -165,7 +175,7 @@ export function renderBalanceCardHtml(report: CheckReport, outDir = ".metabreak"
         <span class="tag signal">fastest_win (${esc(w.mode ?? "solo")})</span>
         <span class="mono">${w.steps} steps · score=${w.score ?? 0} · seed=${w.seed}</span>
         <div class="msg">${esc(w.message)}</div>
-        <code class="cmd">$ metabreak replay ${esc(outDir)}/${esc(w.trace_file)}</code>
+        <code class="cmd">$ metabreak replay ${esc(outDir)}/${esc(w.trace_file)} ${esc(target)}</code>
       </div>`);
   }
   if (report.hunt?.max_score) {
@@ -175,7 +185,7 @@ export function renderBalanceCardHtml(report: CheckReport, outDir = ".metabreak"
         <span class="tag signal">max_score (${esc(m.mode ?? "solo")})</span>
         <span class="mono">score=${m.score ?? 0} · ${m.steps} steps · seed=${m.seed}</span>
         <div class="msg">${esc(m.message)}</div>
-        <code class="cmd">$ metabreak replay ${esc(outDir)}/${esc(m.trace_file)}</code>
+        <code class="cmd">$ metabreak replay ${esc(outDir)}/${esc(m.trace_file)} ${esc(target)}</code>
       </div>`);
   }
 
@@ -298,6 +308,7 @@ export function renderBalanceCardHtml(report: CheckReport, outDir = ".metabreak"
 
 export function renderTerminalSummary(report: CheckReport, outDir: string): string {
   const breaks = countBreaksHunted(report);
+  const target = replayTargetFlag(report.adapter_path);
   const lines: string[] = [];
   lines.push(`METABREAK · ${report.game} (${report.players}P sequential)`);
   lines.push(
@@ -317,7 +328,7 @@ export function renderTerminalSummary(report: CheckReport, outDir: string): stri
       lines.push(
         `    - [${f.kind}] seed=${f.seed} shrunk ${f.original_steps}→${f.shrunk_steps} steps: ${f.message}`
       );
-      lines.push(`      repro: metabreak replay ${outDir}/${f.trace_file}`);
+      lines.push(`      repro: metabreak replay ${outDir}/${f.trace_file} ${target}`);
     }
   }
 
@@ -328,17 +339,17 @@ export function renderTerminalSummary(report: CheckReport, outDir: string): stri
     if (report.hunt.cycle) {
       const c = report.hunt.cycle;
       lines.push(`    - [cycle] ${c.message}`);
-      lines.push(`      repro: metabreak replay ${outDir}/${c.trace_file}`);
+      lines.push(`      repro: metabreak replay ${outDir}/${c.trace_file} ${target}`);
     }
     if (report.hunt.fastest_win) {
       const w = report.hunt.fastest_win;
       lines.push(`    - [fastest_win:${w.mode ?? "solo"}] ${w.message}`);
-      lines.push(`      repro: metabreak replay ${outDir}/${w.trace_file}`);
+      lines.push(`      repro: metabreak replay ${outDir}/${w.trace_file} ${target}`);
     }
     if (report.hunt.max_score) {
       const m = report.hunt.max_score;
       lines.push(`    - [max_score:${m.mode ?? "solo"}] ${m.message}`);
-      lines.push(`      repro: metabreak replay ${outDir}/${m.trace_file}`);
+      lines.push(`      repro: metabreak replay ${outDir}/${m.trace_file} ${target}`);
     }
   }
 

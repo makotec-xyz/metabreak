@@ -1,7 +1,7 @@
 """Real-World Adapter #4: ARCHIA (Real 4P Asymmetric Hex Wargame C99 PufferLib env).
 
 Run with:
-  /home/oswin/Projects/makotec/splendor-puffer/.venv/bin/python \
+  ARCHIA_ENV_PARENT=/tmp/metabreak-real-games $SPLENDOR_PY \
     workers/python/metabreak_worker.py benchmarks/adapters/archia_c99_adapter.py
 """
 

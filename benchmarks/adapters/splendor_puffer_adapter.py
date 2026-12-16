@@ -1,7 +1,7 @@
 """Real-World Adapter #3: Official 2P Splendor (C99 PufferLib Ocean env via Python worker).
 
 Run with:
-  /home/oswin/Projects/makotec/splendor-puffer/.venv/bin/python \
+  SPLENDOR_PUFFER_ROOT=../splendor-puffer $SPLENDOR_PY \
     workers/python/metabreak_worker.py benchmarks/adapters/splendor_puffer_adapter.py
 """
 
@@ -10,11 +10,15 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-SPLENDOR_ROOT = os.environ.get("SPLENDOR_PUFFER_ROOT", "/home/oswin/Projects/makotec/splendor-puffer")
+SPLENDOR_ROOT = os.environ.get(
+    "SPLENDOR_PUFFER_ROOT",
+    str((Path(__file__).resolve().parents[3] / "splendor-puffer")),
+)
 if SPLENDOR_ROOT not in sys.path:
     sys.path.insert(0, SPLENDOR_ROOT)
 

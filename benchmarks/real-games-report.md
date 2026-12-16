@@ -6,10 +6,10 @@ To prove Metabreak works out-of-the-box on real strategy engines we did **not** 
 
 | Game | Runtime / Transport | Players | Adapter LOC | Steps/s | Determinism | Real Findings (`2s` hunt + `check`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`chess.js`** *(MIT npm)* | JS/TS (in-process) | 2P | `82` | `4,679` | **PASS** (10/10) | Caught `92.5%` random-play stall rate (`max_steps=120`); hunted **4-ply repetition cycle** (`step 50 → 54`) + **17-ply cooperative checkmate** (`score=183`). |
+| **`chess.js`** *(BSD-2-Clause npm)* | JS/TS (in-process) | 2P | `82` | `4,679` | **PASS** (10/10) | Caught `92.5%` random-play stall rate (`max_steps=120`); hunted **4-ply repetition cycle** (`step 50 → 54`) + **17-ply cooperative checkmate** (`score=183`). |
 | **`reversi`** *(MIT npm)* | JS/TS (in-process) | 2P | `80` | `37,457` | **PASS** (10/10) | `0` failures, `0%` stalls; hunted **58-step win** (`score=41`) + **57/64-disc blowout** (`max_score=57`); balanced random-play seat CIs (`46.7%` vs `45.0%`, `n=120`). |
 | **`splendor-puffer`** *(C99 PufferLib)* | Python + C99 (Protocol v1 TCP) | 2P | `91` | `11,719` | **PASS** (10/10) | `0` failures, `0%` stalls; hunted **67-step win (`16 VP`)** + **`22 VP` max score** (`seed=162`); Seat 0 `45.0%` vs Seat 1 `54.2%` (`n=120`). |
-| **`archia`** *(4P C99 Hex Wargame)* | Python + C99 (Protocol v1 TCP) | 4P | `93` | `7,972` | **FAIL (9/10)** | **REAL ENGINE BUG CAUGHT & REPRODUCED:** `9/10` cross-episode determinism mismatches in `reset_game_with_seed()` (initial canonical state diverged after prior games; `status: REPRODUCED` via `metabreak replay`). Hunted **108-step win** + **`12 VP` max score**. |
+| **`archia`** *(4P C99 Hex Wargame)* | Python + C99 (Protocol v1 TCP) | 4P | `93` | `7,972` | **FAIL (9/10)** | **REAL ENGINE BUG CAUGHT & REPRODUCED:** `9/10` cross-episode determinism mismatches in `archia.h` `reset_game_with_seed()` (stale `pending_bld` state depends on prior-episode history; reproduced via `metabreak replay` running two consecutive executions on the same worker). Hunted **108-step win** + **`12 VP` max score**. |
 
 ## Key Takeaways
 
