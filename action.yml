@@ -56,37 +56,48 @@ runs:
   steps:
     - name: Run Metabreak
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_ADAPTER: ${{ inputs.adapter }}
+        INPUT_CMD: ${{ inputs.cmd }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_GAMES: ${{ inputs.games }}
+        INPUT_SECONDS: ${{ inputs.seconds }}
+        INPUT_MAX_STEPS: ${{ inputs.max-steps }}
+        INPUT_OUT: ${{ inputs.out }}
+        INPUT_BASELINE_REPORT: ${{ inputs.baseline-report }}
+        INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
       run: |
         set -euo pipefail
-        CLI="${{ github.action_path }}/dist/cli.js"
+        CLI="$ACTION_PATH/dist/cli.js"
         if [ ! -f "$CLI" ]; then
-          (cd "${{ github.action_path }}" && npm ci && npm run build)
+          (cd "$ACTION_PATH" && npm ci && npm run build)
         fi
 
-        ARGS=("${{ inputs.command }}")
-        if [ -n "${{ inputs.cmd }}" ]; then
-          ARGS+=(--cmd "${{ inputs.cmd }}")
-        elif [ -n "${{ inputs.adapter }}" ]; then
-          ARGS+=("${{ inputs.adapter }}")
+        ARGS=("$INPUT_COMMAND")
+        if [ -n "$INPUT_CMD" ]; then
+          ARGS+=(--cmd "$INPUT_CMD")
+        elif [ -n "$INPUT_ADAPTER" ]; then
+          ARGS+=("$INPUT_ADAPTER")
         else
           echo "::error::Provide either 'adapter' or 'cmd' input."
           exit 1
         fi
-        ARGS+=(--games "${{ inputs.games }}" --seconds "${{ inputs.seconds }}" --max-steps "${{ inputs.max-steps }}" --out "${{ inputs.out }}")
+        ARGS+=(--games "$INPUT_GAMES" --seconds "$INPUT_SECONDS" --max-steps "$INPUT_MAX_STEPS" --out "$INPUT_OUT")
 
         OUTPUT=$(node "$CLI" "${ARGS[@]}")
         echo "$OUTPUT"
 
         {
-          echo "### Metabreak (${{ inputs.command }})"
+          echo "### Metabreak ($INPUT_COMMAND)"
           echo '```text'
           echo "$OUTPUT"
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
 
-        if [ -n "${{ inputs.baseline-report }}" ]; then
-          DIFF_ARGS=(diff "${{ inputs.baseline-report }}" "${{ inputs.out }}/check-report.v1.json")
-          if [ "${{ inputs.fail-on-regression }}" = "true" ]; then
+        if [ -n "$INPUT_BASELINE_REPORT" ]; then
+          DIFF_ARGS=(diff "$INPUT_BASELINE_REPORT" "$INPUT_OUT/check-report.v1.json")
+          if [ "$INPUT_FAIL_ON_REGRESSION" = "true" ]; then
             DIFF_ARGS+=(--fail-on-regression)
           fi
           DIFF_OUT=$(node "$CLI" "${DIFF_ARGS[@]}")

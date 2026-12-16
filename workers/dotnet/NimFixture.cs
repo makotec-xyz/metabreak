@@ -21,9 +21,11 @@ public sealed class NimFixtureAdapter : IMetabreakAdapter
     private sealed record NimState(int[] Piles, int TurnPlayer, int Moves);
     private sealed record NimMove(int Pile, int Take);
 
-    public object Reset(int seed)
+    public object Reset(long seed)
     {
-        int shift = Math.Abs(seed) % 3;
+        // Safe for uint32 max (4294967295) and negative int.MinValue without overflow
+        long absSeed = seed < 0 ? unchecked(-(long)seed) : seed;
+        int shift = (int)(absSeed % 3);
         return new NimState(new[] { 3 + shift, 5, 7 - shift }, 0, 0);
     }
 

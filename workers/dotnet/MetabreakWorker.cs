@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -21,7 +22,7 @@ public interface IMetabreakAdapter
     bool HasCycleKey { get; }
     IReadOnlyList<string>? ActionCatalog { get; }
 
-    object Reset(int seed);
+    object Reset(long seed);
     int? Actor(object state);
     IReadOnlyList<object> Legal(object state);
     string ActionKey(object state, object action);
@@ -76,6 +77,11 @@ public sealed class SeededRng
 public static class CanonicalJson
 {
     private static readonly Regex SciRegex = new(@"^([^eE]+)[eE]([+-])0*(\d+)$", RegexOptions.Compiled);
+    // P1-1 fix: emit literal UTF-8 and '<' matching TS JSON.stringify and Python ensure_ascii=False!
+    private static readonly JsonSerializerOptions StringJsonOpts = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     public static int CompareCodePoints(string a, string b)
     {
@@ -141,48 +147,69 @@ public static class CanonicalJson
         return shortest;
     }
 
-    public static string Serialize(object? value)
+    public static string Serialize(object? value) =>
+        SerializeCore(value, new HashSet<object>(ReferenceEqualityComparer.Instance));
+
+    private static string SerializeCore(object? value, HashSet<object> seen)
     {
         if (value is null) return "null";
         if (value is bool b) return b ? "true" : "false";
-        if (value is string s) return JsonSerializer.Serialize(s);
+        if (value is string s) return JsonSerializer.Serialize(s, StringJsonOpts);
         if (value is int i) return i.ToString(CultureInfo.InvariantCulture);
         if (value is long l) return l.ToString(CultureInfo.InvariantCulture);
         if (value is double d) return FormatJsFloat(d);
         if (value is float f) return FormatJsFloat(f);
         if (value is System.Collections.IDictionary dict)
         {
-            var keys = new List<string>();
-            foreach (var k in dict.Keys)
+            if (!seen.Add(dict))
+                throw new InvalidOperationException("Circular reference detected in canonical JSON.");
+            try
             {
-                if (k is not string ks)
-                    throw new InvalidOperationException("Canonical JSON dictionary keys must be strings.");
-                keys.Add(ks);
+                var keys = new List<string>();
+                foreach (var k in dict.Keys)
+                {
+                    if (k is not string ks)
+                        throw new InvalidOperationException("Canonical JSON dictionary keys must be strings.");
+                    keys.Add(ks);
+                }
+                keys.Sort(CompareCodePoints);
+                var sb = new StringBuilder("{");
+                for (int idx = 0; idx < keys.Count; idx++)
+                {
+                    if (idx > 0) sb.Append(',');
+                    sb.Append(JsonSerializer.Serialize(keys[idx], StringJsonOpts));
+                    sb.Append(':');
+                    sb.Append(SerializeCore(dict[keys[idx]], seen));
+                }
+                sb.Append('}');
+                return sb.ToString();
             }
-            keys.Sort(CompareCodePoints);
-            var sb = new StringBuilder("{");
-            for (int idx = 0; idx < keys.Count; idx++)
+            finally
             {
-                if (idx > 0) sb.Append(',');
-                sb.Append(JsonSerializer.Serialize(keys[idx]));
-                sb.Append(':');
-                sb.Append(Serialize(dict[keys[idx]]));
+                seen.Remove(dict);
             }
-            sb.Append('}');
-            return sb.ToString();
         }
         if (value is System.Collections.IEnumerable enumerable)
         {
-            var sb = new StringBuilder("[");
-            bool first = true;
-            foreach (var item in enumerable)
+            if (!seen.Add(enumerable))
+                throw new InvalidOperationException("Circular reference detected in canonical JSON.");
+            try
             {
-                if (!first) sb.Append(',');
-                first = false;
-                sb.Append(Serialize(item));
+                var sb = new StringBuilder("[");
+                bool first = true;
+                foreach (var item in enumerable)
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    sb.Append(SerializeCore(item, seen));
+                }
+                sb.Append(']');
+                return sb.ToString();
             }
-            sb.Append(']');
-            return sb.ToString();
+            finally
+            {
+                seen.Remove(enumerable);
+            }
         }
         throw new InvalidOperationException($"Unsupported type in canonical JSON: {value.GetType().Name}");
     }
@@ -264,7 +291,7 @@ public static class MetabreakWorkerRunner
     private static Dictionary<string, object?> RunCanonicalEpisode(IMetabreakAdapter adapter, JsonElement req)
     {
         string reqId = req.GetProperty("request_id").GetString()!;
-        int seed = req.GetProperty("seed").GetInt32();
+        long seed = req.GetProperty("seed").GetInt64();
         int maxSteps = req.GetProperty("max_steps").GetInt32();
         string policyMode = req.GetProperty("policy_mode").GetString()!;
         string evLevel = req.GetProperty("evidence_level").GetString()!;
