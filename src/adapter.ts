@@ -8,58 +8,77 @@ export interface Outcome {
   winners?: number[];
 }
 
+export type RandomnessMode = "deterministic" | "seeded" | "tape_driven";
+
 /**
- * Minimal 6-method Metabreak Adapter Contract for 1..N sequential player games.
- * Supports BOTH mutable (`step` mutates `state` and returns `void`) and
- * functional (`step` returns a new state `S`) implementations.
- *
- * Deterministic replay uses ONLY `seed + number[]` (indices into `legal(state)`),
- * requiring zero snapshotting.
+ * Core 6-method Metabreak Adapter Contract for 1..N sequential player games.
+ * Supports BOTH mutable (`step` returns `void`) and functional (`step` returns new `S`).
  */
-export interface MetabreakAdapter<S = unknown, A = unknown> {
-  /** Human-readable game name. */
+export interface CoreAdapter<S = unknown, A = unknown> {
   readonly name: string;
-  /** Number of sequential players (1 for solo roguelikes/deckbuilders, 2..N for multiplayer). */
   readonly players: number;
-  /** Initialize a fresh deterministic game state for the given integer seed. */
   reset(seed: number): S;
-  /** Active seat index (0..players-1), or null when the game has reached a terminal state. */
   actor(state: S): number | null;
-  /** Deterministic ordered list of legal actions for the active actor. */
   legal(state: S): readonly A[];
-  /** Apply `action` to `state`. May mutate in place (returning void) or return a new state. */
   step(state: S, action: A): S | void;
-  /** Terminal outcome `{ scores, winners? }`, or null while the game is still in progress. */
   outcome(state: S): Outcome | null;
-  /** Deterministic string fingerprint of game state (for determinism checks and cycle detection). */
   fingerprint(state: S): string;
 }
+
+/**
+ * Optional PortableAdapter capabilities required for cross-runtime `metabreak parity`
+ * and richer cycle/catalog telemetry.
+ */
+export interface PortableAdapter<S = unknown, A = unknown> extends CoreAdapter<S, A> {
+  /** Unique semantic key for an action (required for cross-runtime parity). */
+  actionKey?(state: S, action: A): string;
+  /** Structured canonical state containing all fields affecting future transitions/rewards (required for parity). */
+  canonicalState?(state: S): unknown;
+  /** Optional state projection key for cycle detection (defaults to fingerprint). */
+  cycleKey?(state: S): string;
+  /** Optional full catalog of action keys so unseen_actions can report truly never-offered actions. */
+  actionCatalog?(): readonly string[];
+  /** Randomness contract required for cross-runtime parity. */
+  readonly randomness?: RandomnessMode;
+}
+
+/** Backwards-compatible alias for CoreAdapter / PortableAdapter. */
+export type MetabreakAdapter<S = unknown, A = unknown> = PortableAdapter<S, A>;
 
 export type FailureKind =
   | "exception"
   | "empty_legal_non_terminal"
   | "invalid_actor"
   | "invalid_outcome"
+  | "duplicate_action_key"
   | "non_deterministic"
-  | "stall_limit";
+  | "stall_limit"
+  | "protocol_error";
 
 export type HuntModeLabel = "solo" | "cooperative_bound" | "vs_random";
 
 export type TraceKind = FailureKind | "fastest_win" | "max_score" | "cycle";
 
+export interface ExactDecision {
+  actor: number;
+  key: string;
+}
+
 export interface TraceArtifact {
-  schema_version: "trace.v1";
+  schema_version: "trace.v2";
   game: string;
   adapter_path: string;
   kind: TraceKind;
   mode?: HuntModeLabel;
   seed: number;
-  actions: number[];
+  decisions: ExactDecision[];
   message: string;
   steps: number;
-  score?: number;
+  max_steps?: number;
+  score?: number | null;
   winners?: number[];
-  cycle_fingerprint?: string;
+  failure_signature?: string;
+  cycle_key?: string;
   cycle_start_step?: number;
   cycle_end_step?: number;
 }
@@ -67,18 +86,22 @@ export interface TraceArtifact {
 export interface FailureRecord {
   id: string;
   kind: FailureKind;
+  signature: string;
   message: string;
   seed: number;
   original_steps: number;
   shrunk_steps: number;
-  actions: number[];
+  decisions: ExactDecision[];
   trace_file: string;
 }
 
 export interface SeatTelemetry {
   seat: number;
   wins: number;
+  ties: number;
+  losses: number;
   decided_games: number;
+  /** Strictly binomial win rate: wins / decided_games (ties reported separately). */
   win_rate: number;
   ci_95: [number, number];
   ci_method: "wilson_95";
@@ -90,30 +113,33 @@ export interface HuntFinding {
   mode?: HuntModeLabel;
   seed: number;
   steps: number;
-  score?: number;
+  score?: number | null;
   winners?: number[];
-  cycle_fingerprint?: string;
+  cycle_key?: string;
   cycle_start_step?: number;
   cycle_end_step?: number;
-  actions: number[];
+  decisions: ExactDecision[];
   trace_file: string;
   message: string;
 }
 
-export interface UnseenActionsSummary {
-  total_distinct_seen: number;
-  sampled_labels: string[];
-  rare_actions: Array<{ label: string; count: number; rate: number }>;
+export interface ActionCoverageSummary {
+  total_distinct_offered: number;
+  total_distinct_selected: number;
+  never_selected: string[];
+  never_offered_from_catalog: string[] | null;
+  rare_offered: Array<{ key: string; offered: number; selected: number; offer_rate: number }>;
   note: string;
 }
 
 export interface HuntReport {
   elapsed_ms: number;
   episodes_evaluated: number;
+  generations: number;
   fastest_win: HuntFinding | null;
   max_score: HuntFinding | null;
   cycle: HuntFinding | null;
-  unseen_actions: UnseenActionsSummary | null;
+  action_coverage: ActionCoverageSummary | null;
 }
 
 export interface CheckReport {
@@ -133,9 +159,13 @@ export interface CheckReport {
     total_steps: number;
     elapsed_ms: number;
     steps_per_sec: number;
+    /** Total uncapped failures observed across all games. */
     failure_count: number;
+    /** Number of shrunk witness traces stored in `failures[]`. */
+    stored_failures: number;
     unique_failure_kinds: number;
     stall_count: number;
+    stall_rate: number;
     avg_steps: number;
     p95_steps: number;
     breaks_hunted: number;
@@ -151,33 +181,12 @@ export interface CheckReport {
   hunt: HuntReport | null;
 }
 
-/** Applies a step supporting both functional (returns S) and mutable (returns void) adapters. */
-export function applyStep<S, A>(adapter: MetabreakAdapter<S, A>, state: S, action: A): S {
+export function applyStep<S, A>(adapter: CoreAdapter<S, A>, state: S, action: A): S {
   const next = adapter.step(state, action);
   return next === undefined ? state : next;
 }
 
-export function formatActionLabel(action: unknown): string {
-  if (typeof action === "string") return action;
-  if (typeof action === "number" || typeof action === "boolean") return String(action);
-  if (action && typeof action === "object") {
-    const obj = action as Record<string, unknown>;
-    if (typeof obj.label === "string") return obj.label;
-    if (typeof obj.type === "string") {
-      return typeof obj.id === "string" || typeof obj.id === "number"
-        ? `${obj.type}:${obj.id}`
-        : obj.type;
-    }
-    try {
-      return JSON.stringify(action);
-    } catch {
-      return String(action);
-    }
-  }
-  return String(action);
-}
-
-export function validateAdapter(candidate: unknown, sourcePath: string): MetabreakAdapter {
+export function validateAdapter(candidate: unknown, sourcePath: string): PortableAdapter {
   if (!candidate || typeof candidate !== "object") {
     throw new Error(`Adapter at "${sourcePath}" must export an object (default or named 'adapter').`);
   }
@@ -194,11 +203,24 @@ export function validateAdapter(candidate: unknown, sourcePath: string): Metabre
       throw new Error(`Adapter at "${sourcePath}" is missing required method '${m}()'.`);
     }
   }
-  return candidate as MetabreakAdapter;
+  if (obj.randomness !== undefined) {
+    if (
+      obj.randomness !== "deterministic" &&
+      obj.randomness !== "seeded" &&
+      obj.randomness !== "tape_driven"
+    ) {
+      throw new Error(
+        `Adapter at "${sourcePath}" has invalid randomness="${String(
+          obj.randomness
+        )}" (expected "deterministic" | "seeded" | "tape_driven").`
+      );
+    }
+  }
+  return candidate as PortableAdapter;
 }
 
 export async function loadAdapter(adapterPath: string): Promise<{
-  adapter: MetabreakAdapter;
+  adapter: PortableAdapter;
   resolvedPath: string;
 }> {
   const resolvedPath = path.resolve(adapterPath);

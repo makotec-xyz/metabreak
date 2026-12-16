@@ -6,14 +6,18 @@ export interface WilsonCI {
 }
 
 /**
- * Exact 95% Wilson score confidence interval for binomial proportion k / n.
+ * Exact 95% Wilson score confidence interval for strictly binomial counts k / n
+ * (k must be an integer in [0, n] — never pass fractional tie-shares!).
  * Marks `insufficient_evidence` when n < 30 or half-width > 0.10 (10 percentage points).
  */
 export function wilson95(wins: number, n: number): WilsonCI {
   if (n <= 0) {
     return { rate: 0, low: 0, high: 1, insufficient_evidence: true };
   }
-  const p = Math.max(0, Math.min(1, wins / n));
+  if (!Number.isInteger(wins) || wins < 0 || wins > n) {
+    throw new Error(`wilson95 requires integer wins in [0..n], got wins=${wins}, n=${n}.`);
+  }
+  const p = wins / n;
   const z = 1.959963984540054;
   const z2 = z * z;
   const denom = 1 + z2 / n;

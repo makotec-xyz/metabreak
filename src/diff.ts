@@ -1,10 +1,12 @@
 import type { CheckReport, FailureKind } from "./adapter.js";
+import { round4 } from "./stats.js";
 
 export interface ReportDiff {
   game_base: string;
   game_head: string;
   failure_count_delta: number;
   stall_count_delta: number;
+  stall_rate_delta: number;
   determinism_changed: "unchanged" | "fixed" | "regressed";
   new_failure_kinds: FailureKind[];
   fixed_failure_kinds: FailureKind[];
@@ -25,6 +27,13 @@ export function diffReports(base: CheckReport, head: CheckReport): ReportDiff {
 
   const failure_count_delta = head.summary.failure_count - base.summary.failure_count;
   const stall_count_delta = head.summary.stall_count - base.summary.stall_count;
+  const baseStallRate =
+    base.summary.stall_rate ??
+    (base.summary.games_completed > 0 ? base.summary.stall_count / base.summary.games_completed : 0);
+  const headStallRate =
+    head.summary.stall_rate ??
+    (head.summary.games_completed > 0 ? head.summary.stall_count / head.summary.games_completed : 0);
+  const stall_rate_delta = round4(headStallRate - baseStallRate);
 
   let determinism_changed: ReportDiff["determinism_changed"] = "unchanged";
   if (base.determinism.passed && !head.determinism.passed) {
@@ -53,12 +62,15 @@ export function diffReports(base: CheckReport, head: CheckReport): ReportDiff {
   const hasRegression =
     new_failure_kinds.length > 0 ||
     failure_count_delta > 0 ||
+    stall_count_delta > 0 ||
+    stall_rate_delta > 0.005 ||
     determinism_changed === "regressed" ||
     cycle_status === "introduced";
 
   const hasImprovement =
     fixed_failure_kinds.length > 0 ||
     failure_count_delta < 0 ||
+    stall_count_delta < 0 ||
     determinism_changed === "fixed" ||
     cycle_status === "fixed";
 
@@ -72,6 +84,7 @@ export function diffReports(base: CheckReport, head: CheckReport): ReportDiff {
     game_head: head.game,
     failure_count_delta,
     stall_count_delta,
+    stall_rate_delta,
     determinism_changed,
     new_failure_kinds,
     fixed_failure_kinds,

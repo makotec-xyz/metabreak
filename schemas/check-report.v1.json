@@ -40,8 +40,10 @@
         "elapsed_ms",
         "steps_per_sec",
         "failure_count",
+        "stored_failures",
         "unique_failure_kinds",
         "stall_count",
+        "stall_rate",
         "avg_steps",
         "p95_steps",
         "breaks_hunted"
@@ -52,8 +54,10 @@
         "elapsed_ms": { "type": "number", "minimum": 0 },
         "steps_per_sec": { "type": "number", "minimum": 0 },
         "failure_count": { "type": "integer", "minimum": 0 },
+        "stored_failures": { "type": "integer", "minimum": 0 },
         "unique_failure_kinds": { "type": "integer", "minimum": 0 },
         "stall_count": { "type": "integer", "minimum": 0 },
+        "stall_rate": { "type": "number", "minimum": 0, "maximum": 1 },
         "avg_steps": { "type": "number", "minimum": 0 },
         "p95_steps": { "type": "number", "minimum": 0 },
         "breaks_hunted": { "type": "integer", "minimum": 0 }
@@ -75,10 +79,12 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["seat", "wins", "decided_games", "win_rate", "ci_95", "ci_method", "insufficient_evidence"],
+        "required": ["seat", "wins", "ties", "losses", "decided_games", "win_rate", "ci_95", "ci_method", "insufficient_evidence"],
         "properties": {
           "seat": { "type": "integer", "minimum": 0 },
-          "wins": { "type": "number", "minimum": 0 },
+          "wins": { "type": "integer", "minimum": 0 },
+          "ties": { "type": "integer", "minimum": 0 },
+          "losses": { "type": "integer", "minimum": 0 },
           "decided_games": { "type": "integer", "minimum": 0 },
           "win_rate": { "type": "number", "minimum": 0, "maximum": 1 },
           "ci_95": {
@@ -96,7 +102,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "kind", "message", "seed", "original_steps", "shrunk_steps", "actions", "trace_file"],
+        "required": ["id", "kind", "signature", "message", "seed", "original_steps", "shrunk_steps", "decisions", "trace_file"],
         "properties": {
           "id": { "type": "string" },
           "kind": {
@@ -106,15 +112,28 @@
               "empty_legal_non_terminal",
               "invalid_actor",
               "invalid_outcome",
+              "duplicate_action_key",
               "non_deterministic",
-              "stall_limit"
+              "stall_limit",
+              "protocol_error"
             ]
           },
+          "signature": { "type": "string" },
           "message": { "type": "string" },
           "seed": { "type": "integer" },
           "original_steps": { "type": "integer", "minimum": 0 },
           "shrunk_steps": { "type": "integer", "minimum": 0 },
-          "actions": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["actor", "key"],
+              "properties": {
+                "actor": { "type": "integer", "minimum": 0 },
+                "key": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
           "trace_file": { "type": "string" }
         }
       }
@@ -124,10 +143,11 @@
       "properties": {
         "elapsed_ms": { "type": "number", "minimum": 0 },
         "episodes_evaluated": { "type": "integer", "minimum": 0 },
+        "generations": { "type": "integer", "minimum": 0 },
         "fastest_win": { "type": ["object", "null"] },
         "max_score": { "type": ["object", "null"] },
         "cycle": { "type": ["object", "null"] },
-        "unseen_actions": { "type": ["object", "null"] }
+        "action_coverage": { "type": ["object", "null"] }
       }
     }
   }

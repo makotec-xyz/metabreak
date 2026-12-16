@@ -1,14 +1,15 @@
-import {
-  type CheckReport,
-  type FailureKind,
-  type FailureRecord,
-  type MetabreakAdapter,
-  type Outcome,
-  type SeatTelemetry,
-  applyStep,
+import type {
+  CheckReport,
+  ExactDecision,
+  FailureKind,
+  FailureRecord,
+  PortableAdapter,
+  SeatTelemetry,
 } from "./adapter.js";
-import { SeededRng } from "./rng.js";
-import { mean, percentile, round2, wilson95 } from "./stats.js";
+import { type EpisodeExecutor, LocalEpisodeExecutor } from "./executor.js";
+import type { EpisodeExecutionResult, EpisodeRequest } from "./protocol.js";
+import { mixSeed } from "./rng.js";
+import { mean, percentile, round2, round4, wilson95 } from "./stats.js";
 
 export interface CheckOptions {
   adapterPath: string;
@@ -18,283 +19,129 @@ export interface CheckOptions {
   seedStart?: number;
   determinismChecks?: number;
   maxStoredFailures?: number;
+  batchSize?: number;
 }
 
-interface EpisodeResult {
-  seed: number;
-  actions: number[];
-  fingerprints: string[];
-  steps: number;
-  outcome: Outcome | null;
-  failure?: {
-    kind: FailureKind;
-    message: string;
-  };
+function asExecutor(target: EpisodeExecutor | PortableAdapter): {
+  executor: EpisodeExecutor;
+  owned: boolean;
+} {
+  if ("execute" in target && typeof target.execute === "function") {
+    return { executor: target, owned: false };
+  }
+  return { executor: new LocalEpisodeExecutor(target as PortableAdapter), owned: true };
 }
 
-export function validateOutcome(outcome: Outcome | null, players: number): string | null {
-  if (!outcome || typeof outcome !== "object") {
-    return "Terminal state (actor === null) returned null/invalid outcome.";
+async function runOne(
+  executor: EpisodeExecutor,
+  req: EpisodeRequest
+): Promise<EpisodeExecutionResult> {
+  for await (const res of executor.execute([req])) {
+    return res;
   }
-  if (!Array.isArray(outcome.scores) || outcome.scores.length !== players) {
-    return `Outcome scores must be an array of length ${players}, got ${
-      Array.isArray(outcome.scores) ? outcome.scores.length : typeof outcome.scores
-    }.`;
-  }
-  for (let i = 0; i < players; i++) {
-    if (typeof outcome.scores[i] !== "number" || !Number.isFinite(outcome.scores[i])) {
-      return `Outcome scores[${i}] is not a finite number: ${String(outcome.scores[i])}.`;
-    }
-  }
-  if (outcome.winners !== undefined) {
-    if (!Array.isArray(outcome.winners)) {
-      return "Outcome winners must be an array of seat indices when provided.";
-    }
-    for (const w of outcome.winners) {
-      if (typeof w !== "number" || !Number.isInteger(w) || w < 0 || w >= players) {
-        return `Outcome winner index out of bounds [0..${players - 1}]: ${String(w)}.`;
-      }
-    }
-  }
-  return null;
+  throw new Error(`Executor returned no result for request ${req.request_id}.`);
 }
 
-export function deriveWinners(outcome: Outcome, players: number): number[] {
-  if (outcome.winners !== undefined) {
-    return outcome.winners;
+function outcomesEqual(
+  a: EpisodeExecutionResult["outcome"],
+  b: EpisodeExecutionResult["outcome"]
+): boolean {
+  if (a === null && b === null) return true;
+  if (a === null || b === null) return false;
+  if (a.scores.length !== b.scores.length) return false;
+  for (let i = 0; i < a.scores.length; i++) {
+    if (a.scores[i] !== b.scores[i]) return false;
   }
-  if (players === 1) {
-    return outcome.scores[0] > 0 ? [0] : [];
+  const wa = a.winners ?? [];
+  const wb = b.winners ?? [];
+  if (wa.length !== wb.length) return false;
+  for (let i = 0; i < wa.length; i++) {
+    if (wa[i] !== wb[i]) return false;
   }
-  let best = -Infinity;
-  for (const s of outcome.scores) {
-    if (s > best) best = s;
-  }
-  const winners: number[] = [];
-  for (let i = 0; i < players; i++) {
-    if (outcome.scores[i] === best) winners.push(i);
-  }
-  return winners;
+  return true;
 }
 
-function runEpisode<S, A>(
-  adapter: MetabreakAdapter<S, A>,
-  seed: number,
-  maxSteps: number,
-  recordFingerprints: boolean,
-  fixedActions?: readonly number[]
-): EpisodeResult {
-  const rng = new SeededRng(seed ^ 0x9e3779b9);
-  const actions: number[] = [];
-  const fingerprints: string[] = [];
-
-  let state: S;
-  try {
-    state = adapter.reset(seed);
-    if (recordFingerprints) {
-      fingerprints.push(String(adapter.fingerprint(state)));
-    }
-  } catch (err) {
+function transcriptsMatchCanonical(
+  a: EpisodeExecutionResult,
+  b: EpisodeExecutionResult
+): { ok: boolean; mismatchStep: number; reason: string } {
+  if (a.status !== b.status) {
     return {
-      seed,
-      actions,
-      fingerprints,
-      steps: 0,
-      outcome: null,
-      failure: {
-        kind: "exception",
-        message: `reset(${seed}) threw: ${err instanceof Error ? err.message : String(err)}`,
-      },
+      ok: false,
+      mismatchStep: Math.min(a.steps, b.steps),
+      reason: `status diverged (${a.status} vs ${b.status})`,
     };
   }
-
-  for (let step = 0; step < maxSteps; step++) {
-    let active: number | null;
-    try {
-      active = adapter.actor(state);
-    } catch (err) {
-      return {
-        seed,
-        actions,
-        fingerprints,
-        steps: step,
-        outcome: null,
-        failure: {
-          kind: "exception",
-          message: `actor() threw at step ${step}: ${err instanceof Error ? err.message : String(err)}`,
-        },
-      };
-    }
-
-    if (active === null) {
-      try {
-        const out = adapter.outcome(state);
-        const errMsg = validateOutcome(out, adapter.players);
-        if (errMsg) {
-          return {
-            seed,
-            actions,
-            fingerprints,
-            steps: step,
-            outcome: null,
-            failure: { kind: "invalid_outcome", message: errMsg },
-          };
-        }
-        return { seed, actions, fingerprints, steps: step, outcome: out };
-      } catch (err) {
-        return {
-          seed,
-          actions,
-          fingerprints,
-          steps: step,
-          outcome: null,
-          failure: {
-            kind: "exception",
-            message: `outcome() threw at step ${step}: ${err instanceof Error ? err.message : String(err)}`,
-          },
-        };
-      }
-    }
-
-    if (typeof active !== "number" || !Number.isInteger(active) || active < 0 || active >= adapter.players) {
-      return {
-        seed,
-        actions,
-        fingerprints,
-        steps: step,
-        outcome: null,
-        failure: {
-          kind: "invalid_actor",
-          message: `actor() returned invalid seat ${String(active)} at step ${step} (expected 0..${adapter.players - 1} or null).`,
-        },
-      };
-    }
-
-    let legalActions: readonly A[];
-    try {
-      legalActions = adapter.legal(state);
-    } catch (err) {
-      return {
-        seed,
-        actions,
-        fingerprints,
-        steps: step,
-        outcome: null,
-        failure: {
-          kind: "exception",
-          message: `legal() threw at step ${step}: ${err instanceof Error ? err.message : String(err)}`,
-        },
-      };
-    }
-
-    if (!Array.isArray(legalActions) || legalActions.length === 0) {
-      return {
-        seed,
-        actions,
-        fingerprints,
-        steps: step,
-        outcome: null,
-        failure: {
-          kind: "empty_legal_non_terminal",
-          message: `legal() returned empty array at step ${step} while actor=${active} (non-terminal).`,
-        },
-      };
-    }
-
-    let idx: number;
-    if (fixedActions !== undefined) {
-      if (step >= fixedActions.length) {
-        return { seed, actions, fingerprints, steps: step, outcome: null };
-      }
-      idx = fixedActions[step] % legalActions.length;
-    } else {
-      idx = rng.int(legalActions.length);
-    }
-    actions.push(idx);
-
-    try {
-      state = applyStep(adapter, state, legalActions[idx]);
-      if (recordFingerprints) {
-        fingerprints.push(String(adapter.fingerprint(state)));
-      }
-    } catch (err) {
-      return {
-        seed,
-        actions,
-        fingerprints,
-        steps: step + 1,
-        outcome: null,
-        failure: {
-          kind: "exception",
-          message: `step() threw at step ${step} (action index ${idx}): ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        },
-      };
-    }
-  }
-
-  // Reached maxSteps — check if terminal on final step
-  try {
-    const active = adapter.actor(state);
-    if (active === null) {
-      const out = adapter.outcome(state);
-      const errMsg = validateOutcome(out, adapter.players);
-      if (errMsg) {
-        return {
-          seed,
-          actions,
-          fingerprints,
-          steps: maxSteps,
-          outcome: null,
-          failure: { kind: "invalid_outcome", message: errMsg },
-        };
-      }
-      return { seed, actions, fingerprints, steps: maxSteps, outcome: out };
-    }
-  } catch (err) {
+  if (a.initial_canonical_state !== b.initial_canonical_state) {
     return {
-      seed,
-      actions,
-      fingerprints,
-      steps: maxSteps,
-      outcome: null,
-      failure: {
-        kind: "exception",
-        message: `final check threw at step ${maxSteps}: ${err instanceof Error ? err.message : String(err)}`,
-      },
+      ok: false,
+      mismatchStep: 0,
+      reason: `initial canonical state diverged (${a.initial_canonical_state} vs ${b.initial_canonical_state})`,
     };
   }
-
-  return {
-    seed,
-    actions,
-    fingerprints,
-    steps: maxSteps,
-    outcome: null,
-    failure: {
-      kind: "stall_limit",
-      message: `Game exceeded max_steps=${maxSteps} without reaching terminal state.`,
-    },
-  };
+  const ta = a.transcript ?? [];
+  const tb = b.transcript ?? [];
+  const len = Math.min(ta.length, tb.length);
+  for (let i = 0; i < len; i++) {
+    if (ta[i].canonical_state !== tb[i].canonical_state || ta[i].actor !== tb[i].actor) {
+      return {
+        ok: false,
+        mismatchStep: ta[i].step,
+        reason: `canonical state diverged at step ${ta[i].step}`,
+      };
+    }
+  }
+  if (ta.length !== tb.length) {
+    return {
+      ok: false,
+      mismatchStep: len,
+      reason: `transcript length diverged (${ta.length} vs ${tb.length})`,
+    };
+  }
+  if (a.final_canonical_state !== b.final_canonical_state) {
+    return {
+      ok: false,
+      mismatchStep: a.steps,
+      reason: `final canonical state diverged`,
+    };
+  }
+  if (!outcomesEqual(a.outcome, b.outcome)) {
+    return {
+      ok: false,
+      mismatchStep: a.steps,
+      reason: `terminal outcome diverged (${JSON.stringify(a.outcome)} vs ${JSON.stringify(
+        b.outcome
+      )})`,
+    };
+  }
+  return { ok: true, mismatchStep: -1, reason: "" };
 }
 
-function shrinkFailureTrace<S, A>(
-  adapter: MetabreakAdapter<S, A>,
+/**
+ * Shrinks a failing ExactDecision trace using K=1 requests on a warm persistent executor.
+ * Enforces STABLE FAILURE SIGNATURE so an unrelated exception can never replace the original bug.
+ */
+async function shrinkFailureTrace(
+  executor: EpisodeExecutor,
   seed: number,
-  actions: readonly number[],
+  decisions: readonly ExactDecision[],
   targetKind: FailureKind,
+  targetSignature: string,
   maxSteps: number
-): number[] {
-  if (targetKind === "stall_limit" || targetKind === "non_deterministic" || actions.length <= 1) {
-    return [...actions];
+): Promise<ExactDecision[]> {
+  if (
+    targetKind === "stall_limit" ||
+    targetKind === "non_deterministic" ||
+    targetKind === "protocol_error" ||
+    decisions.length <= 1
+  ) {
+    return [...decisions];
   }
 
-  let best = [...actions];
-  // 1. Try binary-like chunk removal from front/middle
+  let best = [...decisions];
   let chunkSize = Math.max(1, Math.floor(best.length / 2));
   let attempts = 0;
-  const maxAttempts = 64;
+  const maxAttempts = 48;
 
   while (chunkSize >= 1 && best.length > 1 && attempts < maxAttempts) {
     let improved = false;
@@ -302,9 +149,22 @@ function shrinkFailureTrace<S, A>(
       const candidate = best.slice(0, start).concat(best.slice(start + chunkSize));
       if (candidate.length === 0) continue;
       attempts++;
-      const res = runEpisode(adapter, seed, maxSteps, false, candidate);
-      if (res.failure && res.failure.kind === targetKind) {
-        best = res.actions;
+      const res = await runOne(executor, {
+        request_id: `shrink-${seed}-${attempts}`,
+        seed,
+        max_steps: maxSteps,
+        policy_mode: "exact_decisions",
+        evidence_level: "witness",
+        decisions: candidate,
+      });
+      if (
+        res.status === "failure" &&
+        res.failure &&
+        res.failure.kind === targetKind &&
+        res.failure.signature === targetSignature &&
+        (res.decisions?.length ?? candidate.length) < best.length
+      ) {
+        best = res.decisions ? [...res.decisions] : candidate;
         improved = true;
         break;
       }
@@ -316,123 +176,189 @@ function shrinkFailureTrace<S, A>(
   return best;
 }
 
-export function runCheck<S, A>(
-  adapter: MetabreakAdapter<S, A>,
+export async function runCheck(
+  target: EpisodeExecutor | PortableAdapter,
   options: CheckOptions
-): CheckReport {
+): Promise<CheckReport> {
+  const { executor, owned } = asExecutor(target);
+  const caps = executor.capabilities();
+
   const maxGames = options.maxGames ?? 500;
   const maxSeconds = options.maxSeconds ?? 5;
   const maxSteps = options.maxSteps ?? 200;
   const seedStart = options.seedStart ?? 1;
   const determinismChecks = options.determinismChecks ?? 10;
   const maxStoredFailures = options.maxStoredFailures ?? 10;
+  // Adaptive batch size for check: 32..256 (clamped to remaining games)
+  const batchSize = Math.max(1, Math.min(256, options.batchSize ?? 64));
 
   const t0 = performance.now();
   const deadline = t0 + maxSeconds * 1000;
 
   let gamesCompleted = 0;
   let totalSteps = 0;
+  let totalFailures = 0;
   let stallCount = 0;
   let detChecked = 0;
   let detMismatches = 0;
   const stepCounts: number[] = [];
 
-  const seatWins = new Array<number>(adapter.players).fill(0);
+  const seatWins = new Array<number>(caps.players).fill(0);
+  const seatTies = new Array<number>(caps.players).fill(0);
+  const seatLosses = new Array<number>(caps.players).fill(0);
   let decidedGames = 0;
 
   const failures: FailureRecord[] = [];
   const seenKinds = new Set<FailureKind>();
-  const failureKindCounts = new Map<FailureKind, number>();
+  const storedKindCounts = new Map<FailureKind, number>();
 
-  for (let i = 0; i < maxGames; i++) {
-    if (i > 0 && performance.now() >= deadline) break;
-    const seed = seedStart + i;
-    const checkDet = detChecked < determinismChecks;
+  try {
+    let cursor = 0;
+    while (cursor < maxGames) {
+      if (cursor > 0 && performance.now() >= deadline) break;
+      const curBatchSize = Math.min(batchSize, maxGames - cursor);
+      const requests: EpisodeRequest[] = [];
 
-    const ep = runEpisode(adapter, seed, maxSteps, checkDet);
-    gamesCompleted++;
-    totalSteps += ep.steps;
-    stepCounts.push(ep.steps);
-
-    if (ep.failure) {
-      if (ep.failure.kind === "stall_limit") stallCount++;
-      seenKinds.add(ep.failure.kind);
-      const count = (failureKindCounts.get(ep.failure.kind) ?? 0) + 1;
-      failureKindCounts.set(ep.failure.kind, count);
-
-      if (failures.length < maxStoredFailures && count <= 3) {
-        const shrunk = shrinkFailureTrace(adapter, seed, ep.actions, ep.failure.kind, maxSteps);
-        const id = `fail-${ep.failure.kind}-s${seed}`;
-        failures.push({
-          id,
-          kind: ep.failure.kind,
-          message: ep.failure.message,
+      for (let j = 0; j < curBatchSize; j++) {
+        const idx = cursor + j;
+        const seed = seedStart + idx;
+        const wantDet = detChecked + j < determinismChecks;
+        requests.push({
+          request_id: `chk-${idx}`,
           seed,
-          original_steps: ep.actions.length,
-          shrunk_steps: shrunk.length,
-          actions: shrunk,
-          trace_file: `traces/${id}.json`,
+          max_steps: maxSteps,
+          policy_mode: "random",
+          evidence_level: wantDet ? "transcript" : "witness",
+          rng_seed: mixSeed(seed, 0x9e3779b9),
         });
       }
-      continue;
-    }
 
-    if (checkDet) {
-      detChecked++;
-      const ep2 = runEpisode(adapter, seed, maxSteps, true, ep.actions);
-      const sameLength = ep2.fingerprints.length === ep.fingerprints.length;
-      let mismatchStep = -1;
-      if (sameLength) {
-        for (let k = 0; k < ep.fingerprints.length; k++) {
-          if (ep.fingerprints[k] !== ep2.fingerprints[k]) {
-            mismatchStep = k;
-            break;
+      const batchResults: EpisodeExecutionResult[] = [];
+      for await (const res of executor.execute(requests)) {
+        batchResults.push(res);
+      }
+
+      for (const ep of batchResults) {
+        gamesCompleted++;
+        totalSteps += ep.steps;
+        stepCounts.push(ep.steps);
+
+        // Run determinism check on first N games that completed at least reset (including stalls!)
+        const canDetCheck =
+          detChecked < determinismChecks &&
+          !(ep.status === "failure" && ep.failure?.step === 0 && ep.failure.kind === "exception");
+
+        if (canDetCheck && ep.decisions) {
+          detChecked++;
+          const replayRes = await runOne(executor, {
+            request_id: `det-${ep.seed}`,
+            seed: ep.seed,
+            max_steps: maxSteps,
+            policy_mode: "exact_decisions",
+            evidence_level: "transcript",
+            decisions: ep.decisions,
+          });
+
+          const cmp = transcriptsMatchCanonical(ep, replayRes);
+          if (!cmp.ok) {
+            detMismatches++;
+            totalFailures++;
+            seenKinds.add("non_deterministic");
+            const stored = (storedKindCounts.get("non_deterministic") ?? 0) + 1;
+            storedKindCounts.set("non_deterministic", stored);
+            if (failures.length < maxStoredFailures && stored <= 3) {
+              const id = `fail-non_deterministic-s${ep.seed}`;
+              failures.push({
+                id,
+                kind: "non_deterministic",
+                signature: `non_deterministic|step|${cmp.reason.replace(/\d+/g, "#")}`,
+                message: `Determinism mismatch on seed=${ep.seed} at step ${cmp.mismatchStep}: ${cmp.reason}.`,
+                seed: ep.seed,
+                original_steps: ep.decisions.length,
+                shrunk_steps: ep.decisions.length,
+                decisions: ep.decisions,
+                trace_file: `traces/${id}.json`,
+              });
+            }
           }
         }
-      } else {
-        mismatchStep = Math.min(ep.fingerprints.length, ep2.fingerprints.length);
-      }
 
-      if (mismatchStep >= 0 || ep2.failure) {
-        detMismatches++;
-        seenKinds.add("non_deterministic");
-        if (failures.length < maxStoredFailures) {
-          const id = `fail-non_deterministic-s${seed}`;
-          failures.push({
-            id,
-            kind: "non_deterministic",
-            message: `Fingerprint mismatch on deterministic replay at step ${mismatchStep} (seed=${seed}).`,
-            seed,
-            original_steps: ep.actions.length,
-            shrunk_steps: ep.actions.length,
-            actions: ep.actions,
-            trace_file: `traces/${id}.json`,
-          });
+        if (ep.status === "failure" && ep.failure) {
+          totalFailures++;
+          if (ep.failure.kind === "stall_limit") stallCount++;
+          seenKinds.add(ep.failure.kind);
+          const stored = (storedKindCounts.get(ep.failure.kind) ?? 0) + 1;
+          storedKindCounts.set(ep.failure.kind, stored);
+
+          if (failures.length < maxStoredFailures && stored <= 3) {
+            const origDecisions = ep.decisions ?? [];
+            const shrunk = await shrinkFailureTrace(
+              executor,
+              ep.seed,
+              origDecisions,
+              ep.failure.kind,
+              ep.failure.signature,
+              maxSteps
+            );
+            const id = `fail-${ep.failure.kind}-s${ep.seed}`;
+            failures.push({
+              id,
+              kind: ep.failure.kind,
+              signature: ep.failure.signature,
+              message: ep.failure.message,
+              seed: ep.seed,
+              original_steps: origDecisions.length,
+              shrunk_steps: shrunk.length,
+              decisions: shrunk,
+              trace_file: `traces/${id}.json`,
+            });
+          }
+          continue;
+        }
+
+        if (ep.status === "terminal" && ep.outcome) {
+          decidedGames++;
+          const winners = ep.winners;
+          if (caps.players === 1) {
+            if (winners.includes(0)) seatWins[0]++;
+            else seatLosses[0]++;
+          } else if (winners.length === 1) {
+            const w = winners[0];
+            for (let s = 0; s < caps.players; s++) {
+              if (s === w) seatWins[s]++;
+              else seatLosses[s]++;
+            }
+          } else if (winners.length > 1) {
+            const winSet = new Set(winners);
+            for (let s = 0; s < caps.players; s++) {
+              if (winSet.has(s)) seatTies[s]++;
+              else seatLosses[s]++;
+            }
+          } else {
+            for (let s = 0; s < caps.players; s++) {
+              seatTies[s]++;
+            }
+          }
         }
       }
-    }
 
-    if (ep.outcome) {
-      const winners = deriveWinners(ep.outcome, adapter.players);
-      decidedGames++;
-      if (winners.length > 0) {
-        const share = 1 / winners.length;
-        for (const w of winners) {
-          seatWins[w] += share;
-        }
-      }
+      cursor += curBatchSize;
     }
+  } finally {
+    if (owned) await executor.close();
   }
 
   const elapsedMs = Math.max(0.1, performance.now() - t0);
   const stepsPerSec = Math.round((totalSteps / elapsedMs) * 1000);
 
   const seatTelemetry: SeatTelemetry[] = [];
-  for (let s = 0; s < adapter.players; s++) {
+  for (let s = 0; s < caps.players; s++) {
     const ci = wilson95(seatWins[s], decidedGames);
     seatTelemetry.push({
       seat: s,
-      wins: round2(seatWins[s]),
+      wins: seatWins[s],
+      ties: seatTies[s],
+      losses: seatLosses[s],
       decided_games: decidedGames,
       win_rate: ci.rate,
       ci_95: [ci.low, ci.high],
@@ -444,9 +370,9 @@ export function runCheck<S, A>(
   return {
     schema_version: "check-report.v1",
     generated_at: new Date().toISOString(),
-    game: adapter.name,
+    game: caps.name,
     adapter_path: options.adapterPath,
-    players: adapter.players,
+    players: caps.players,
     budget: {
       max_games: maxGames,
       max_seconds: maxSeconds,
@@ -458,16 +384,18 @@ export function runCheck<S, A>(
       total_steps: totalSteps,
       elapsed_ms: round2(elapsedMs),
       steps_per_sec: stepsPerSec,
-      failure_count: failures.length,
+      failure_count: totalFailures,
+      stored_failures: failures.length,
       unique_failure_kinds: seenKinds.size,
       stall_count: stallCount,
+      stall_rate: gamesCompleted > 0 ? round4(stallCount / gamesCompleted) : 0,
       avg_steps: round2(mean(stepCounts)),
       p95_steps: round2(percentile(stepCounts, 95)),
       breaks_hunted: 0,
     },
     determinism: {
       checked_games: detChecked,
-      passed: detMismatches === 0,
+      passed: detChecked > 0 && detMismatches === 0,
       mismatches: detMismatches,
     },
     telemetry_disclaimer: "random-play telemetry — not a strategic balance verdict",

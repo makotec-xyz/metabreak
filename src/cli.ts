@@ -1,41 +1,50 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import {
-  type CheckReport,
-  type TraceArtifact,
-  loadAdapter,
-} from "./adapter.js";
+import { type CheckReport, type TraceArtifact, loadAdapter } from "./adapter.js";
 import { runCheck } from "./check.js";
 import { diffReports } from "./diff.js";
+import {
+  type EpisodeExecutor,
+  LocalEpisodeExecutor,
+  RemoteWorkerExecutor,
+} from "./executor.js";
 import { runHunt } from "./hunt.js";
+import { runParity } from "./parity.js";
 import {
   countBreaksHunted,
   renderBalanceCardHtml,
   renderBalanceCardSvg,
   renderDiffSummary,
+  renderParitySummary,
   renderTerminalSummary,
+  renderVerifyWorkerSummary,
 } from "./render.js";
 import { replayTrace } from "./replay.js";
+import { type VerifyWorkerMode, verifyWorker } from "./verify-worker.js";
 
 function printHelp(): void {
-  console.log(`metabreak — Adversarial check, existence-proof hunting & deterministic replay for 1..N strategy games
+  console.log(`metabreak — Adversarial check, existence-proof hunting, replay & differential parity for 1..N strategy games
 
 Usage:
-  metabreak init [file]                       Scaffold a starter 6-method game adapter (.ts)
-  metabreak check <adapter> [options]         Run seeded invariant, determinism & random-play telemetry checks
-  metabreak hunt <adapter> [options]          Hunt existence proofs (fastest_win, max_score, cycle, unseen_actions)
-  metabreak replay <trace.json> [options]     Deterministically replay and verify a saved trace
-  metabreak diff <base.json> <head.json>      Compare two check-report.v1.json files
+  metabreak init [file]                                    Scaffold a starter 6-method game adapter (.ts)
+  metabreak check <adapter | --cmd CMD> [options]          Run invariant, determinism & random-play telemetry checks
+  metabreak hunt <adapter | --cmd CMD> [options]           Generational hunt (fastest_win, max_score, cycle, coverage)
+  metabreak replay <trace.json> [options]                  Deterministically replay an ExactTrace v2 file
+  metabreak diff <base.json> <head.json> [options]         Compare two check-report.v1.json files
+  metabreak parity --authoritative <T> --accelerator <T>   Differential parity check (supports file paths or cmd:...)
+  metabreak verify-worker --cmd <CMD> [options]            Certify an external worker (protocol + fixture modes)
 
-Options (check / hunt):
-  --games <N>          Max games for check (default: 500)
+Options:
+  --cmd <CMD>          Use a remote Protocol v1 worker command instead of a local JS/TS adapter
+  --games <N>          Max games (default: 500 for check, 50 for parity)
   --seconds <S>        Time budget in seconds (default: 3)
   --max-steps <M>      Max steps per game (default: 200 for check, 120 for hunt)
   --seed <N>           Starting seed (default: 1)
-  --mode <M>           2P+ hunt mode: vs_random | cooperative (default: vs_random; 1P is always solo)
+  --mode <M>           Hunt 2P+ mode: vs_random | cooperative; verify-worker mode: protocol | fixture | both
+  --fixture <PATH>     Reference JS/TS fixture adapter for verify-worker fixture mode
   --out <DIR>          Output directory (default: .metabreak)
-  --json               Emit raw JSON to stdout (diff / replay)
+  --json               Emit raw JSON to stdout
   --adapter <PATH>     Override adapter path during replay
   --fail-on-regression Exit code 1 if diff verdict is regressed or mixed
 `);
@@ -77,43 +86,53 @@ function numFlag(flags: Record<string, string | boolean>, key: string, fallback:
   return parsed;
 }
 
+async function openTarget(spec: string): Promise<{ executor: EpisodeExecutor; label: string }> {
+  if (spec.startsWith("cmd:")) {
+    const cmd = spec.slice(4).trim();
+    const executor = await RemoteWorkerExecutor.connect({ command: cmd });
+    return { executor, label: spec };
+  }
+  const { adapter } = await loadAdapter(spec);
+  return { executor: new LocalEpisodeExecutor(adapter), label: spec };
+}
+
 function writeReportArtifacts(report: CheckReport, outDir: string): void {
   const tracesDir = path.join(outDir, "traces");
   fs.mkdirSync(tracesDir, { recursive: true });
 
-  // Write failure traces
   for (const f of report.failures) {
     const artifact: TraceArtifact = {
-      schema_version: "trace.v1",
+      schema_version: "trace.v2",
       game: report.game,
       adapter_path: report.adapter_path,
       kind: f.kind,
       seed: f.seed,
-      actions: f.actions,
+      decisions: f.decisions,
       message: f.message,
       steps: f.shrunk_steps,
+      max_steps: report.budget.max_steps,
+      failure_signature: f.signature,
     };
     fs.writeFileSync(path.join(outDir, f.trace_file), JSON.stringify(artifact, null, 2) + "\n");
   }
 
-  // Write hunt traces
   if (report.hunt) {
     const findings = [report.hunt.fastest_win, report.hunt.max_score, report.hunt.cycle];
     for (const h of findings) {
       if (!h) continue;
       const artifact: TraceArtifact = {
-        schema_version: "trace.v1",
+        schema_version: "trace.v2",
         game: report.game,
         adapter_path: report.adapter_path,
         kind: h.kind,
         mode: h.mode,
         seed: h.seed,
-        actions: h.actions,
+        decisions: h.decisions,
         message: h.message,
         steps: h.steps,
-        score: h.score,
+        score: h.score ?? null,
         winners: h.winners,
-        cycle_fingerprint: h.cycle_fingerprint,
+        cycle_key: h.cycle_key,
         cycle_start_step: h.cycle_start_step,
         cycle_end_step: h.cycle_end_step,
       };
@@ -127,17 +146,11 @@ function writeReportArtifacts(report: CheckReport, outDir: string): void {
     path.join(outDir, "check-report.v1.json"),
     JSON.stringify(report, null, 2) + "\n"
   );
-  fs.writeFileSync(
-    path.join(outDir, "balance-card.html"),
-    renderBalanceCardHtml(report, outDir)
-  );
-  fs.writeFileSync(
-    path.join(outDir, "balance-card.svg"),
-    renderBalanceCardSvg(report, outDir)
-  );
+  fs.writeFileSync(path.join(outDir, "balance-card.html"), renderBalanceCardHtml(report, outDir));
+  fs.writeFileSync(path.join(outDir, "balance-card.svg"), renderBalanceCardSvg(report, outDir));
 }
 
-const STARTER_TEMPLATE = `import type { MetabreakAdapter, Outcome } from "metabreak";
+const STARTER_TEMPLATE = `import type { CoreAdapter, Outcome } from "metabreak";
 
 interface GameState {
   turn: number;
@@ -148,7 +161,7 @@ interface GameState {
 
 type Action = "attack" | "defend" | "focus";
 
-const adapter: MetabreakAdapter<GameState, Action> = {
+const adapter: CoreAdapter<GameState, Action> = {
   name: "My Strategy Game",
   players: 1,
   reset(seed: number): GameState {
@@ -201,85 +214,103 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "check") {
-    const adapterPath = positional[0];
-    if (!adapterPath) throw new Error("Usage: metabreak check <adapter> [options]");
+    const spec =
+      typeof flags.cmd === "string" ? `cmd:${flags.cmd}` : positional[0];
+    if (!spec) throw new Error("Usage: metabreak check <adapter | --cmd CMD> [options]");
     const outDir = typeof flags.out === "string" ? flags.out : ".metabreak";
-    const { adapter } = await loadAdapter(adapterPath);
-
-    const report = runCheck(adapter, {
-      adapterPath,
-      maxGames: Math.floor(numFlag(flags, "games", 500)),
-      maxSeconds: numFlag(flags, "seconds", 3),
-      maxSteps: Math.floor(numFlag(flags, "max-steps", 200)),
-      seedStart: Math.floor(numFlag(flags, "seed", 1)),
-    });
-
-    writeReportArtifacts(report, outDir);
-    console.log(renderTerminalSummary(report, outDir));
+    const { executor, label } = await openTarget(spec);
+    try {
+      const report = await runCheck(executor, {
+        adapterPath: label,
+        maxGames: Math.floor(numFlag(flags, "games", 500)),
+        maxSeconds: numFlag(flags, "seconds", 3),
+        maxSteps: Math.floor(numFlag(flags, "max-steps", 200)),
+        seedStart: Math.floor(numFlag(flags, "seed", 1)),
+      });
+      writeReportArtifacts(report, outDir);
+      console.log(renderTerminalSummary(report, outDir));
+    } finally {
+      await executor.close();
+    }
     return;
   }
 
   if (cmd === "hunt") {
-    const adapterPath = positional[0];
-    if (!adapterPath) throw new Error("Usage: metabreak hunt <adapter> [options]");
+    const spec =
+      typeof flags.cmd === "string" ? `cmd:${flags.cmd}` : positional[0];
+    if (!spec) throw new Error("Usage: metabreak hunt <adapter | --cmd CMD> [options]");
     const outDir = typeof flags.out === "string" ? flags.out : ".metabreak";
-    const { adapter } = await loadAdapter(adapterPath);
-
     const modeFlag = typeof flags.mode === "string" ? flags.mode : "vs_random";
     const multiplayerMode =
       modeFlag === "cooperative" || modeFlag === "cooperative_bound"
         ? "cooperative_bound"
         : "vs_random";
-
     const seconds = numFlag(flags, "seconds", 2);
     const maxSteps = Math.floor(numFlag(flags, "max-steps", 120));
     const seedStart = Math.floor(numFlag(flags, "seed", 1));
 
-    // Run a quick baseline check (or merge existing report if present) so hunt emits a complete check-report.v1.json + cards
-    const report = runCheck(adapter, {
-      adapterPath,
-      maxGames: Math.floor(numFlag(flags, "games", 100)),
-      maxSeconds: Math.min(1, seconds),
-      maxSteps,
-      seedStart,
-    });
-
-    report.hunt = runHunt(adapter, {
-      maxSeconds: seconds,
-      maxSteps,
-      seedStart,
-      multiplayerMode,
-    });
-
-    writeReportArtifacts(report, outDir);
-    console.log(renderTerminalSummary(report, outDir));
+    const { executor, label } = await openTarget(spec);
+    try {
+      const report = await runCheck(executor, {
+        adapterPath: label,
+        maxGames: Math.floor(numFlag(flags, "games", 100)),
+        maxSeconds: Math.min(1, seconds),
+        maxSteps,
+        seedStart,
+      });
+      report.hunt = await runHunt(executor, {
+        maxSeconds: seconds,
+        maxSteps,
+        seedStart,
+        multiplayerMode,
+      });
+      writeReportArtifacts(report, outDir);
+      console.log(renderTerminalSummary(report, outDir));
+    } finally {
+      await executor.close();
+    }
     return;
   }
 
   if (cmd === "replay") {
     const tracePath = positional[0];
-    if (!tracePath) throw new Error("Usage: metabreak replay <trace.json> [--adapter PATH]");
+    if (!tracePath) throw new Error("Usage: metabreak replay <trace.json> [--adapter PATH | --cmd CMD]");
     const raw = JSON.parse(fs.readFileSync(path.resolve(tracePath), "utf8")) as TraceArtifact;
-    const adapterPath = typeof flags.adapter === "string" ? flags.adapter : raw.adapter_path;
-    const { adapter } = await loadAdapter(adapterPath);
-    const res = replayTrace(adapter, raw);
+    const spec =
+      typeof flags.cmd === "string"
+        ? `cmd:${flags.cmd}`
+        : typeof flags.adapter === "string"
+        ? flags.adapter
+        : raw.adapter_path;
 
-    if (flags.json) {
-      console.log(JSON.stringify(res, null, 2));
-    } else {
-      console.log(`METABREAK REPLAY · ${raw.game} [${raw.kind}] seed=${raw.seed}`);
-      console.log(`  status: ${res.reproduced ? "REPRODUCED" : "NOT REPRODUCED"} — ${res.reason}`);
-      console.log(`  init fingerprint: ${res.initialFingerprint}`);
-      for (const step of res.logs) {
-        console.log(
-          `    #${String(step.step).padStart(2, "0")} seat=${step.actor} idx=${step.actionIndex} action=${step.actionLabel} -> ${step.fingerprint}`
-        );
+    const { executor } = await openTarget(spec);
+    try {
+      const res = await replayTrace(executor, raw);
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`METABREAK REPLAY · ${raw.game} [${raw.kind}] seed=${raw.seed}`);
+        console.log(`  status: ${res.reproduced ? "REPRODUCED" : "NOT REPRODUCED"} — ${res.reason}`);
+        console.log(`  init state: ${res.initialCanonicalState}`);
+        for (const step of res.transcript) {
+          if (step.chosen_key !== undefined) {
+            console.log(
+              `    #${String(step.step).padStart(2, "0")} seat=${step.actor} key=${step.chosen_key}`
+            );
+          }
+        }
+        if (res.outcome) {
+          console.log(
+            `  outcome: scores=${JSON.stringify(res.outcome.scores)} winners=${JSON.stringify(
+              res.outcome.winners ?? []
+            )}`
+          );
+        }
       }
-      if (res.outcome) {
-        console.log(`  outcome: scores=${JSON.stringify(res.outcome.scores)} winners=${JSON.stringify(res.outcome.winners ?? [])}`);
-      }
+      if (!res.reproduced) process.exitCode = 1;
+    } finally {
+      await executor.close();
     }
-    if (!res.reproduced) process.exitCode = 1;
     return;
   }
 
@@ -300,6 +331,60 @@ async function main(): Promise<void> {
     if (flags["fail-on-regression"] && (d.verdict === "regressed" || d.verdict === "mixed")) {
       process.exitCode = 1;
     }
+    return;
+  }
+
+  if (cmd === "parity") {
+    const authSpec = typeof flags.authoritative === "string" ? flags.authoritative : positional[0];
+    const accelSpec = typeof flags.accelerator === "string" ? flags.accelerator : positional[1];
+    if (!authSpec || !accelSpec) {
+      throw new Error(
+        "Usage: metabreak parity --authoritative <path|cmd:...> --accelerator <path|cmd:...> [--games N]"
+      );
+    }
+    const auth = await openTarget(authSpec);
+    const accel = await openTarget(accelSpec);
+    try {
+      const report = await runParity(auth.executor, accel.executor, {
+        maxGames: Math.floor(numFlag(flags, "games", 50)),
+        maxSteps: Math.floor(numFlag(flags, "max-steps", 200)),
+        seedStart: Math.floor(numFlag(flags, "seed", 1)),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(renderParitySummary(report));
+      }
+      if (!report.passed) process.exitCode = 1;
+    } finally {
+      await auth.executor.close();
+      await accel.executor.close();
+    }
+    return;
+  }
+
+  if (cmd === "verify-worker") {
+    const workerCmd = typeof flags.cmd === "string" ? flags.cmd : positional[0];
+    if (!workerCmd) {
+      throw new Error(
+        "Usage: metabreak verify-worker --cmd <CMD> [--mode protocol|fixture|both] [--fixture PATH]"
+      );
+    }
+    const modeRaw = typeof flags.mode === "string" ? flags.mode : "protocol";
+    const mode: VerifyWorkerMode =
+      modeRaw === "fixture" || modeRaw === "both" ? modeRaw : "protocol";
+
+    let refFixture;
+    if (typeof flags.fixture === "string") {
+      refFixture = (await loadAdapter(flags.fixture)).adapter;
+    }
+    const report = await verifyWorker(workerCmd, mode, refFixture);
+    if (flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(renderVerifyWorkerSummary(report));
+    }
+    if (!report.passed) process.exitCode = 1;
     return;
   }
 

@@ -1,259 +1,189 @@
-import {
-  type MetabreakAdapter,
-  type Outcome,
-  type TraceArtifact,
-  applyStep,
-  formatActionLabel,
-} from "./adapter.js";
-import { deriveWinners, validateOutcome } from "./check.js";
-
-export interface ReplayStepLog {
-  step: number;
-  actor: number;
-  actionIndex: number;
-  actionLabel: string;
-  fingerprint: string;
-}
+import type { Outcome, PortableAdapter, TraceArtifact } from "./adapter.js";
+import { type EpisodeExecutor, LocalEpisodeExecutor } from "./executor.js";
+import type { StepEvidence } from "./protocol.js";
 
 export interface ReplayResult {
   reproduced: boolean;
   reason: string;
   stepsExecuted: number;
-  initialFingerprint: string;
-  finalFingerprint: string;
+  initialCanonicalState: string;
+  finalCanonicalState: string;
   outcome: Outcome | null;
-  logs: ReplayStepLog[];
+  transcript: StepEvidence[];
 }
 
-export function replayTrace<S, A>(
-  adapter: MetabreakAdapter<S, A>,
+/**
+ * Replays an ExactTrace v2 (`decisions: { actor, key }[]`) through the canonical
+ * episode state machine (local or remote worker). Fails closed on illegal, missing,
+ * or ambiguous keys, and verifies exact reproduction of the recorded trace kind.
+ */
+export async function replayTrace(
+  target: EpisodeExecutor | PortableAdapter,
   trace: TraceArtifact,
-  maxSteps = 500
-): ReplayResult {
-  const logs: ReplayStepLog[] = [];
-  const seenFingerprints = new Map<string, number>();
+  maxStepsOverride?: number
+): Promise<ReplayResult> {
+  const owned = !("execute" in target && typeof target.execute === "function");
+  const executor: EpisodeExecutor = owned
+    ? new LocalEpisodeExecutor(target as PortableAdapter)
+    : (target as EpisodeExecutor);
 
-  let state: S;
-  let initialFingerprint = "";
-  let finalFingerprint = "";
+  const maxSteps =
+    maxStepsOverride ??
+    trace.max_steps ??
+    (trace.kind === "stall_limit" ? Math.max(1, trace.steps) : Math.max(500, trace.decisions.length + 1));
 
   try {
-    state = adapter.reset(trace.seed);
-    initialFingerprint = String(adapter.fingerprint(state));
-    finalFingerprint = initialFingerprint;
-    seenFingerprints.set(initialFingerprint, 0);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      reproduced: trace.kind === "exception",
-      reason: `reset(${trace.seed}) threw: ${msg}`,
-      stepsExecuted: 0,
-      initialFingerprint,
-      finalFingerprint,
-      outcome: null,
-      logs,
-    };
-  }
-
-  for (let i = 0; i < trace.actions.length && i < maxSteps; i++) {
-    let active: number | null;
-    try {
-      active = adapter.actor(state);
-    } catch (err) {
-      return {
-        reproduced: trace.kind === "exception",
-        reason: `actor() threw at step ${i}: ${err instanceof Error ? err.message : String(err)}`,
-        stepsExecuted: i,
-        initialFingerprint,
-        finalFingerprint,
-        outcome: null,
-        logs,
-      };
+    let res = null;
+    for await (const r of executor.execute([
+      {
+        request_id: `replay-${trace.kind}-s${trace.seed}`,
+        seed: trace.seed,
+        max_steps: maxSteps,
+        policy_mode: "exact_decisions",
+        evidence_level: "transcript",
+        decisions: trace.decisions,
+        detect_cycles: trace.kind === "cycle",
+      },
+    ])) {
+      res = r;
     }
 
-    if (active === null) {
-      break;
-    }
-
-    if (typeof active !== "number" || !Number.isInteger(active) || active < 0 || active >= adapter.players) {
-      return {
-        reproduced: trace.kind === "invalid_actor",
-        reason: `invalid actor=${String(active)} at step ${i}`,
-        stepsExecuted: i,
-        initialFingerprint,
-        finalFingerprint,
-        outcome: null,
-        logs,
-      };
-    }
-
-    let legalActions: readonly A[];
-    try {
-      legalActions = adapter.legal(state);
-    } catch (err) {
-      return {
-        reproduced: trace.kind === "exception",
-        reason: `legal() threw at step ${i}: ${err instanceof Error ? err.message : String(err)}`,
-        stepsExecuted: i,
-        initialFingerprint,
-        finalFingerprint,
-        outcome: null,
-        logs,
-      };
-    }
-
-    if (!Array.isArray(legalActions) || legalActions.length === 0) {
-      return {
-        reproduced: trace.kind === "empty_legal_non_terminal",
-        reason: `empty legal() at step ${i} while actor=${active}`,
-        stepsExecuted: i,
-        initialFingerprint,
-        finalFingerprint,
-        outcome: null,
-        logs,
-      };
-    }
-
-    const idx = trace.actions[i];
-    if (idx < 0 || idx >= legalActions.length) {
+    if (!res) {
       return {
         reproduced: false,
-        reason: `action index ${idx} out of bounds [0..${legalActions.length - 1}] at step ${i}`,
-        stepsExecuted: i,
-        initialFingerprint,
-        finalFingerprint,
+        reason: "Executor returned no result for replay.",
+        stepsExecuted: 0,
+        initialCanonicalState: "",
+        finalCanonicalState: "",
         outcome: null,
-        logs,
+        transcript: [],
       };
     }
 
-    const action = legalActions[idx];
-    const label = formatActionLabel(action);
+    const base = {
+      stepsExecuted: res.steps,
+      initialCanonicalState: res.initial_canonical_state ?? "",
+      finalCanonicalState: res.final_canonical_state ?? "",
+      outcome: res.outcome,
+      transcript: res.transcript ?? [],
+    };
 
-    try {
-      state = applyStep(adapter, state, action);
-      finalFingerprint = String(adapter.fingerprint(state));
-    } catch (err) {
-      logs.push({
-        step: i,
-        actor: active,
-        actionIndex: idx,
-        actionLabel: label,
-        fingerprint: "<threw>",
-      });
+    // Exact decision mismatch (illegal key or wrong actor) ALWAYS fails reproduction
+    if (
+      res.status === "incomplete" &&
+      res.failure &&
+      (res.failure.signature === "exact_key_illegal|step" ||
+        res.failure.signature === "exact_actor_mismatch|step")
+    ) {
       return {
-        reproduced: trace.kind === "exception",
-        reason: `step() threw at step ${i} (${label}): ${err instanceof Error ? err.message : String(err)}`,
-        stepsExecuted: i + 1,
-        initialFingerprint,
-        finalFingerprint,
-        outcome: null,
-        logs,
+        ...base,
+        reproduced: false,
+        reason: res.failure.message,
       };
     }
 
-    logs.push({
-      step: i,
-      actor: active,
-      actionIndex: idx,
-      actionLabel: label,
-      fingerprint: finalFingerprint,
-    });
-
-    const prev = seenFingerprints.get(finalFingerprint);
-    if (trace.kind === "cycle" && prev !== undefined) {
-      return {
-        reproduced: true,
-        reason: `Cycle reproduced: fingerprint ${finalFingerprint} repeated at step ${prev} -> ${i + 1}.`,
-        stepsExecuted: i + 1,
-        initialFingerprint,
-        finalFingerprint,
-        outcome: null,
-        logs,
-      };
-    }
-    if (prev === undefined) {
-      seenFingerprints.set(finalFingerprint, i + 1);
-    }
-  }
-
-  // Post-loop terminal check
-  const active = adapter.actor(state);
-  if (active === null) {
-    const out = adapter.outcome(state);
-    const errMsg = validateOutcome(out, adapter.players);
-    if (errMsg) {
-      return {
-        reproduced: trace.kind === "invalid_outcome",
-        reason: errMsg,
-        stepsExecuted: logs.length,
-        initialFingerprint,
-        finalFingerprint,
-        outcome: null,
-        logs,
-      };
-    }
-    if (out) {
-      const winners = deriveWinners(out, adapter.players);
-      if (trace.kind === "fastest_win") {
-        const won = winners.includes(0) && logs.length === trace.steps;
+    if (trace.kind === "cycle") {
+      if (res.cycle) {
+        const keyOk = !trace.cycle_key || res.cycle.cycle_key === trace.cycle_key;
+        const stepOk =
+          trace.cycle_end_step === undefined || res.cycle.end_step === trace.cycle_end_step;
         return {
-          reproduced: won,
-          reason: won
-            ? `Fastest win reproduced in ${logs.length} steps (score=${out.scores[0]}).`
-            : `Did not match fastest_win (winners=${JSON.stringify(winners)}, steps=${logs.length}).`,
-          stepsExecuted: logs.length,
-          initialFingerprint,
-          finalFingerprint,
-          outcome: out,
-          logs,
-        };
-      }
-      if (trace.kind === "max_score") {
-        const matched = trace.score === undefined || out.scores[0] >= trace.score;
-        return {
-          reproduced: matched,
-          reason: matched
-            ? `Max score reproduced: ${out.scores[0]} in ${logs.length} steps.`
-            : `Score ${out.scores[0]} < expected ${trace.score}.`,
-          stepsExecuted: logs.length,
-          initialFingerprint,
-          finalFingerprint,
-          outcome: out,
-          logs,
+          ...base,
+          reproduced: keyOk && stepOk,
+          reason:
+            keyOk && stepOk
+              ? `Cycle reproduced: cycleKey ${res.cycle.cycle_key} repeated at step ${res.cycle.start_step} -> ${res.cycle.end_step}.`
+              : `Cycle differed (got key=${res.cycle.cycle_key} end=${res.cycle.end_step}, expected key=${trace.cycle_key} end=${trace.cycle_end_step}).`,
         };
       }
       return {
+        ...base,
         reproduced: false,
-        reason: `Reached terminal state normally (scores=${JSON.stringify(out.scores)}), expected ${trace.kind}.`,
-        stepsExecuted: logs.length,
-        initialFingerprint,
-        finalFingerprint,
-        outcome: out,
-        logs,
+        reason: `No cycle reproduced after ${res.steps} steps.`,
       };
     }
-  }
 
-  if (trace.kind === "stall_limit") {
+    if (trace.kind === "fastest_win") {
+      if (res.status === "terminal" && res.outcome) {
+        const won = res.winners.includes(0);
+        const stepOk = res.steps === trace.steps;
+        const scoreOk =
+          trace.score === undefined ||
+          trace.score === null ||
+          res.outcome.scores[0] === trace.score;
+        const ok = won && stepOk && scoreOk;
+        return {
+          ...base,
+          reproduced: ok,
+          reason: ok
+            ? `Fastest win reproduced in ${res.steps} steps (score=${res.outcome.scores[0]}).`
+            : `Fastest win mismatch (won=${won}, steps=${res.steps}/${trace.steps}, score=${res.outcome.scores[0]}/${trace.score}).`,
+        };
+      }
+      return {
+        ...base,
+        reproduced: false,
+        reason: `Did not reach terminal win (status=${res.status}, steps=${res.steps}).`,
+      };
+    }
+
+    if (trace.kind === "max_score") {
+      if (res.status === "terminal" && res.outcome) {
+        const ok =
+          trace.score === undefined ||
+          trace.score === null ||
+          res.outcome.scores[0] === trace.score;
+        return {
+          ...base,
+          reproduced: ok,
+          reason: ok
+            ? `Max score reproduced: ${res.outcome.scores[0]} in ${res.steps} steps.`
+            : `Score mismatch: got ${res.outcome.scores[0]}, expected ${trace.score}.`,
+        };
+      }
+      return {
+        ...base,
+        reproduced: false,
+        reason: `Did not reach terminal state (status=${res.status}).`,
+      };
+    }
+
+    if (trace.kind === "stall_limit") {
+      const ok =
+        trace.steps > 0 &&
+        res.status === "failure" &&
+        res.failure?.kind === "stall_limit" &&
+        res.steps >= trace.steps;
+      return {
+        ...base,
+        reproduced: ok,
+        reason: ok
+          ? `Stall reproduced: non-terminal after ${res.steps} steps.`
+          : `Stall NOT reproduced (status=${res.status}, steps=${res.steps}, expected >=${trace.steps} > 0).`,
+      };
+    }
+
+    // Invariant / exception failure kinds
+    if (res.status === "failure" && res.failure) {
+      const kindOk = res.failure.kind === trace.kind;
+      const sigOk =
+        !trace.failure_signature || res.failure.signature === trace.failure_signature;
+      const ok = kindOk && sigOk;
+      return {
+        ...base,
+        reproduced: ok,
+        reason: ok
+          ? `Failure [${res.failure.kind}] reproduced: ${res.failure.message}`
+          : `Failure mismatch: got ${res.failure.kind} (${res.failure.signature}), expected ${trace.kind} (${trace.failure_signature ?? "any"}).`,
+      };
+    }
+
     return {
-      reproduced: true,
-      reason: `Stall reproduced: non-terminal after ${logs.length} steps.`,
-      stepsExecuted: logs.length,
-      initialFingerprint,
-      finalFingerprint,
-      outcome: null,
-      logs,
+      ...base,
+      reproduced: false,
+      reason: `Expected ${trace.kind}, but episode ended with status=${res.status} after ${res.steps} steps.`,
     };
+  } finally {
+    if (owned) await executor.close();
   }
-
-  return {
-    reproduced: false,
-    reason: `Trace ended after ${logs.length} steps without reproducing ${trace.kind}.`,
-    stepsExecuted: logs.length,
-    initialFingerprint,
-    finalFingerprint,
-    outcome: null,
-    logs,
-  };
 }

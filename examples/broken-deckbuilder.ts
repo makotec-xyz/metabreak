@@ -1,11 +1,11 @@
-import type { MetabreakAdapter, Outcome } from "../dist/index.js";
+import type { PortableAdapter, Outcome } from "../dist/index.js";
 
 /**
  * Example 1: 1-Player Solo Roguelike Deckbuilder (mutable step).
  *
  * Intentionally contains 3 classic strategy-game bugs so `metabreak check` and
- * `metabreak hunt` immediately discover reproducible traces:
- *   1. Infinite-mana combo cycle (`spark_ritual` <-> `echo_crystal`) with identical state fingerprint.
+ * `metabreak hunt` immediately discover reproducible ExactTrace v2 proofs:
+ *   1. Infinite-mana combo cycle (`spark_ritual` <-> `echo_crystal`) with identical cycleKey.
  *   2. 2-action Turn-1 boss kill exploit (`overcharge` -> `shatter_lance` = 20 dmg vs 20 HP boss).
  *   3. Rare crash bug (`unstable_transmute` throws when `turn >= 2 && mana === 0 && block === 0`).
  */
@@ -31,12 +31,23 @@ type DeckAction =
   | "unstable_transmute"
   | "end_turn";
 
-const brokenDeckbuilder: MetabreakAdapter<DeckState, DeckAction> = {
+const ALL_ACTIONS: readonly DeckAction[] = [
+  "strike",
+  "defend",
+  "spark_ritual",
+  "echo_crystal",
+  "overcharge",
+  "shatter_lance",
+  "unstable_transmute",
+  "end_turn",
+];
+
+const brokenDeckbuilder: PortableAdapter<DeckState, DeckAction> = {
   name: "Broken Deckbuilder (1P Demo)",
   players: 1,
+  randomness: "deterministic",
 
   reset(seed: number): DeckState {
-    // Seed varies starting HP slightly (16..20) while keeping Turn-1 exploit reproducible
     const bonusHp = Math.abs(seed) % 5;
     return {
       seed,
@@ -65,7 +76,6 @@ const brokenDeckbuilder: MetabreakAdapter<DeckState, DeckAction> = {
     if (state.mana >= 2) {
       actions.push("shatter_lance");
     }
-    // Intentional zero-cost mana generator + 1-mana neutralizer -> state cycle
     if (state.mana < 4) {
       actions.push("spark_ritual");
     }
@@ -77,6 +87,14 @@ const brokenDeckbuilder: MetabreakAdapter<DeckState, DeckAction> = {
     }
     actions.push("end_turn");
     return actions;
+  },
+
+  actionKey(_state: DeckState, action: DeckAction): string {
+    return action;
+  },
+
+  actionCatalog(): readonly string[] {
+    return ALL_ACTIONS;
   },
 
   step(state: DeckState, action: DeckAction): void {
@@ -109,18 +127,18 @@ const brokenDeckbuilder: MetabreakAdapter<DeckState, DeckAction> = {
         break;
       }
       case "spark_ritual": {
-        // Intentional bug: +1 mana for 0 cost without advancing turn
         state.mana += 1;
         break;
       }
       case "echo_crystal": {
-        // Intentional bug: -1 mana for 0 effect -> pairs with spark_ritual into a 2-step infinite loop
         state.mana -= 1;
         break;
       }
       case "unstable_transmute": {
         if (state.mana === 0 && state.block === 0) {
-          throw new Error("Zero-mana division in unstable_transmute damage formula (turn=" + state.turn + ")");
+          throw new Error(
+            "Zero-mana division in unstable_transmute damage formula (turn=" + state.turn + ")"
+          );
         }
         const dmg = Math.floor(12 / Math.max(1, state.mana));
         state.mana = 0;
@@ -143,15 +161,37 @@ const brokenDeckbuilder: MetabreakAdapter<DeckState, DeckAction> = {
   outcome(state: DeckState): Outcome | null {
     if (this.actor(state) !== null) return null;
     const won = state.bossHp <= 0 && state.hp > 0;
-    const finalScore = won ? state.score + state.hp * 25 + Math.max(0, 12 - state.turn) * 50 : state.score;
+    const finalScore = won
+      ? state.score + state.hp * 25 + Math.max(0, 12 - state.turn) * 50
+      : state.score;
     return {
       scores: [finalScore],
       winners: won ? [0] : [],
     };
   },
 
+  canonicalState(state: DeckState): unknown {
+    return {
+      block: state.block,
+      bossHp: state.bossHp,
+      doubled: state.doubled,
+      hp: state.hp,
+      mana: state.mana,
+      score: state.score,
+      turn: state.turn,
+    };
+  },
+
+  cycleKey(state: DeckState): string {
+    return `t${state.turn}:hp${state.hp}:b${state.bossHp}:m${state.mana}:blk${state.block}:d${
+      state.doubled ? 1 : 0
+    }`;
+  },
+
   fingerprint(state: DeckState): string {
-    return `t${state.turn}:hp${state.hp}:b${state.bossHp}:m${state.mana}:blk${state.block}:d${state.doubled ? 1 : 0}`;
+    return `t${state.turn}:hp${state.hp}:b${state.bossHp}:m${state.mana}:blk${state.block}:d${
+      state.doubled ? 1 : 0
+    }:s${state.score}`;
   },
 };
 

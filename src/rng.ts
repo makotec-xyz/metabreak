@@ -1,7 +1,31 @@
 /**
- * Deterministic Mulberry32 PRNG (zero dependencies).
- * Produces reproducible floats in [0, 1) and integers in [0, max).
+ * Golden-Vector Mulberry32 PRNG (zero dependencies).
+ *
+ * Exact cross-runtime specification:
+ *   state = (state + 0x6D2B79F5) >>> 0
+ *   t = imul(state ^ (state >>> 15), state | 1)
+ *   t = (t + imul(t ^ (t >>> 7), t | 61)) ^ t
+ *   word = (t ^ (t >>> 14)) >>> 0
+ *
+ * Index mapping:
+ *   if (n <= 1) return 0 without drawing from the RNG.
+ *   else return Math.floor((word * n) / 4294967296).
  */
+export const GOLDEN_MULBERRY32_VECTORS: ReadonlyArray<{
+  seed: number;
+  words: readonly [number, number, number, number];
+}> = [
+  { seed: 0, words: [1144304738, 1416247, 958946056, 627933444] },
+  { seed: 1, words: [2693262067, 11749833, 2265367787, 4213581821] },
+  { seed: 4294967295, words: [3850105811, 813802916, 3073704848, 4054706436] },
+];
+
+/** Exact 32-bit unsigned seed mixing using Math.imul (never float multiply). */
+export function mixSeed(seed: number, salt: number): number {
+  const mixed = ((seed >>> 0) ^ (salt >>> 0)) >>> 0;
+  return Math.imul(mixed, 2654435761) >>> 0;
+}
+
 export class SeededRng {
   private state: number;
 
@@ -9,17 +33,25 @@ export class SeededRng {
     this.state = seed >>> 0;
   }
 
-  /** Returns a deterministic float in [0, 1). */
-  next(): number {
+  /** Returns the next unsigned 32-bit integer in [0, 2^32 - 1]. */
+  nextWord(): number {
     this.state = (this.state + 0x6d2b79f5) >>> 0;
     let t = Math.imul(this.state ^ (this.state >>> 15), 1 | this.state);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    return (t ^ (t >>> 14)) >>> 0;
   }
 
-  /** Returns an integer in [0, max). */
+  /** Returns a deterministic float in [0, 1). */
+  next(): number {
+    return this.nextWord() / 4294967296;
+  }
+
+  /**
+   * Returns a deterministic integer in [0, max).
+   * When max <= 1, returns 0 WITHOUT advancing RNG state.
+   */
   int(max: number): number {
     if (max <= 1) return 0;
-    return Math.floor(this.next() * max);
+    return Math.floor((this.nextWord() * max) / 4294967296);
   }
 }

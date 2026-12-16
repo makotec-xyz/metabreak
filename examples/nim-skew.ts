@@ -1,10 +1,9 @@
-import type { MetabreakAdapter, Outcome } from "../dist/index.js";
+import type { PortableAdapter, Outcome } from "../dist/index.js";
 
 /**
  * Example 2: Clean 2-Player Sequential Nim (functional immutable step).
- *
- * Three piles `[3, 5, 7]` (varied slightly by seed). Active player removes
- * 1..pile stones from any non-empty pile; player who takes the last stone wins.
+ * Implements PortableAdapter (`actionKey`, `canonicalState`, `randomness: "deterministic"`)
+ * so it serves as the reference fixture for JS <-> Python differential parity.
  */
 
 interface NimState {
@@ -19,9 +18,10 @@ interface NimMove {
   label: string;
 }
 
-const nimSkew: MetabreakAdapter<NimState, NimMove> = {
+const nimSkew: PortableAdapter<NimState, NimMove> = {
   name: "Nim 3-Pile (2P Functional Demo)",
   players: 2,
+  randomness: "deterministic",
 
   reset(seed: number): NimState {
     const shift = Math.abs(seed) % 3;
@@ -48,6 +48,10 @@ const nimSkew: MetabreakAdapter<NimState, NimMove> = {
     return moves;
   },
 
+  actionKey(_state: NimState, action: NimMove): string {
+    return `take/${action.pile}/${action.take}`;
+  },
+
   step(state: NimState, action: NimMove): NimState {
     const next: [number, number, number] = [state.piles[0], state.piles[1], state.piles[2]];
     next[action.pile] -= action.take;
@@ -60,7 +64,6 @@ const nimSkew: MetabreakAdapter<NimState, NimMove> = {
 
   outcome(state: NimState): Outcome | null {
     if (this.actor(state) !== null) return null;
-    // The player who just moved took the last stone
     const winner = state.turnPlayer === 0 ? 1 : 0;
     return {
       scores: winner === 0 ? [100 - state.moves, 0] : [0, 100 - state.moves],
@@ -68,8 +71,16 @@ const nimSkew: MetabreakAdapter<NimState, NimMove> = {
     };
   },
 
+  canonicalState(state: NimState): unknown {
+    return {
+      moves: state.moves,
+      piles: [...state.piles],
+      turnPlayer: state.turnPlayer,
+    };
+  },
+
   fingerprint(state: NimState): string {
-    return `p${state.turnPlayer}:[${state.piles.join(",")}]`;
+    return `p${state.turnPlayer}:[${state.piles.join(",")}]:m${state.moves}`;
   },
 };
 
