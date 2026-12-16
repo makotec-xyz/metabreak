@@ -8,6 +8,7 @@ import {
 import {
   DuplicateActionKeyError,
   canonicalJson,
+  compareCodePoints,
   resolveActionKeys,
   resolveExactActionKey,
 } from "./canonical.js";
@@ -38,10 +39,15 @@ export function validateOutcome(outcome: Outcome | null, players: number): strin
     if (!Array.isArray(outcome.winners)) {
       return "Outcome winners must be an array of seat indices when provided.";
     }
+    const seenWinners = new Set<number>();
     for (const w of outcome.winners) {
       if (typeof w !== "number" || !Number.isInteger(w) || w < 0 || w >= players) {
         return `Outcome winner index out of bounds [0..${players - 1}]: ${String(w)}.`;
       }
+      if (seenWinners.has(w)) {
+        return `Outcome winners contains duplicate seat index ${w}.`;
+      }
+      seenWinners.add(w);
     }
   }
   return null;
@@ -65,10 +71,17 @@ export function deriveWinners(outcome: Outcome, players: number): number[] {
   return winners;
 }
 
+/**
+ * Builds a stable failure signature that normalizes ONLY known volatile fields
+ * (step/seed/turn/actor numbers), preserving distinct rule IDs (e.g. `rule 1` vs `rule 2`).
+ */
 export function buildFailureSignature(kind: FailureKind, phase: string, err: unknown): string {
   const raw = err instanceof Error ? `${err.name}:${err.message}` : String(err);
-  // Strip volatile numbers (e.g. turn=4 -> turn=#) so shrinking preserves exact bug identity
-  const normalized = raw.replace(/\d+/g, "#").slice(0, 120);
+  const normalized = raw
+    .replace(/\b(step|seed|turn|actor)=\d+/gi, "$1=#")
+    .replace(/\b(at step|seed|turn)\s+\d+/gi, "$1 #")
+    .replace(/reset\(\d+\)/g, "reset(#)")
+    .slice(0, 140);
   return `${kind}|${phase}|${normalized}`;
 }
 
@@ -86,9 +99,18 @@ function getCycleKeyStr<S, A>(adapter: PortableAdapter<S, A>, state: S): string 
   return String(adapter.fingerprint(state));
 }
 
+function mapToPlainCounts(m: Map<string, number> | undefined): Record<string, number> | undefined {
+  if (!m) return undefined;
+  const out = Object.create(null) as Record<string, number>;
+  for (const [k, v] of m.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
 /**
  * ONE canonical episode state machine shared by `check`, `hunt`, `replay`, and `parity`.
- * Guarantees identical terminal, empty-legal, stall, determinism, and action-key semantics.
+ * Guarantees identical terminal, empty-legal, duplicate-key, stall, determinism, and action-key semantics.
  */
 export function runCanonicalEpisode<S, A>(
   adapter: PortableAdapter<S, A>,
@@ -97,17 +119,13 @@ export function runCanonicalEpisode<S, A>(
   const needDecisions = req.evidence_level !== "summary" || req.detect_cycles === true;
   const needTranscript =
     req.evidence_level === "transcript" || req.evidence_level === "canonical_debug";
-  const needCanonical = req.evidence_level === "canonical_debug" || needTranscript;
+  const needCanonical = needTranscript;
 
   const decisions: ExactDecision[] = [];
   const controlledGenome: number[] = [];
   const transcript: StepEvidence[] = [];
-  const offeredCounts: Record<string, number> | undefined = req.collect_action_counts
-    ? {}
-    : undefined;
-  const selectedCounts: Record<string, number> | undefined = req.collect_action_counts
-    ? {}
-    : undefined;
+  const offeredMap = req.collect_action_counts ? new Map<string, number>() : undefined;
+  const selectedMap = req.collect_action_counts ? new Map<string, number>() : undefined;
 
   const rng = new SeededRng(req.rng_seed ?? mixSeed(req.seed, 0x9e3779b9));
   const oppRng = new SeededRng(req.opp_rng_seed ?? mixSeed(req.seed, 0x517cc1b7));
@@ -141,8 +159,8 @@ export function runCanonicalEpisode<S, A>(
       initial_canonical_state: initCanon,
       final_canonical_state: lastCanon,
       transcript: needTranscript ? transcript : undefined,
-      offered_counts: offeredCounts,
-      selected_counts: selectedCounts,
+      offered_counts: mapToPlainCounts(offeredMap),
+      selected_counts: mapToPlainCounts(selectedMap),
     };
   };
 
@@ -213,8 +231,8 @@ export function runCanonicalEpisode<S, A>(
         initialCanon,
         lastCanon,
         transcript,
-        offeredCounts,
-        selectedCounts,
+        offeredMap,
+        selectedMap,
         needDecisions,
         needTranscript,
         needCanonical,
@@ -287,13 +305,12 @@ export function runCanonicalEpisode<S, A>(
       );
     }
 
-    if (offeredCounts) {
+    if (offeredMap) {
       for (const k of legalKeys) {
-        offeredCounts[k] = (offeredCounts[k] ?? 0) + 1;
+        offeredMap.set(k, (offeredMap.get(k) ?? 0) + 1);
       }
     }
 
-    // If exact_decisions ran out of decisions before terminal, break to post-loop check
     if (req.policy_mode === "exact_decisions") {
       const decs = req.decisions ?? [];
       if (step >= decs.length) {
@@ -304,6 +321,17 @@ export function runCanonicalEpisode<S, A>(
     let chosenIdx: number;
     if (req.policy_mode === "exact_decisions") {
       const dec = (req.decisions ?? [])[step];
+      if (!dec || typeof dec !== "object" || typeof dec.key !== "string" || !Number.isInteger(dec.actor)) {
+        return fail(
+          "exception",
+          "exact_decision",
+          `Malformed ExactTrace decision at step ${step}.`,
+          step,
+          undefined,
+          initialCanon,
+          lastCanon
+        );
+      }
       if (dec.actor !== active) {
         return {
           request_id: req.request_id,
@@ -318,7 +346,7 @@ export function runCanonicalEpisode<S, A>(
           transcript: needTranscript ? transcript : undefined,
           failure: {
             kind: "invalid_actor",
-            signature: `exact_actor_mismatch|step`,
+            signature: "exact_actor_mismatch|step",
             message: `ExactTrace actor mismatch at step ${step}: trace expected seat ${dec.actor}, engine has seat ${active}.`,
             step,
           },
@@ -339,7 +367,7 @@ export function runCanonicalEpisode<S, A>(
           transcript: needTranscript ? transcript : undefined,
           failure: {
             kind: "exception",
-            signature: `exact_key_illegal|step`,
+            signature: "exact_key_illegal|step",
             message: `ExactTrace action key "${dec.key}" is not uniquely legal at step ${step}.`,
             step,
           },
@@ -361,23 +389,40 @@ export function runCanonicalEpisode<S, A>(
         chosenIdx = oppRng.int(legalActions.length);
       }
     } else {
-      // uniform random
       chosenIdx = rng.int(legalActions.length);
     }
 
     const chosenKey = legalKeys[chosenIdx];
-    if (selectedCounts) {
-      selectedCounts[chosenKey] = (selectedCounts[chosenKey] ?? 0) + 1;
+    if (selectedMap) {
+      selectedMap.set(chosenKey, (selectedMap.get(chosenKey) ?? 0) + 1);
     }
 
     if (needTranscript) {
+      let stepCycleKey: string | undefined;
+      if (req.detect_cycles) {
+        try {
+          stepCycleKey = getCycleKeyStr(adapter, state);
+        } catch (err) {
+          return fail(
+            "exception",
+            "cycleKey",
+            `cycleKey() threw at step ${step}: ${err instanceof Error ? err.message : String(err)}`,
+            step,
+            err,
+            initialCanon,
+            lastCanon
+          );
+        }
+      }
       transcript.push({
         step,
         actor: active,
         canonical_state: lastCanon,
-        cycle_key: req.detect_cycles ? getCycleKeyStr(adapter, state) : undefined,
+        cycle_key: stepCycleKey,
         sorted_legal_keys:
-          req.evidence_level === "canonical_debug" ? [...legalKeys].sort() : undefined,
+          req.evidence_level === "canonical_debug"
+            ? [...legalKeys].sort(compareCodePoints)
+            : undefined,
         chosen_key: chosenKey,
       });
     }
@@ -437,7 +482,7 @@ export function runCanonicalEpisode<S, A>(
     }
   }
 
-  // Post-loop check (handles exact maxSteps win AND immediate empty legal() after final action!)
+  // Post-loop check (ALWAYS validates actor, legal(), AND actionKey uniqueness regardless of evidence_level!)
   let finalActor: number | null;
   try {
     finalActor = adapter.actor(state);
@@ -465,8 +510,8 @@ export function runCanonicalEpisode<S, A>(
       initialCanon,
       lastCanon,
       transcript,
-      offeredCounts,
-      selectedCounts,
+      offeredMap,
+      selectedMap,
       needDecisions,
       needTranscript,
       needCanonical,
@@ -483,7 +528,9 @@ export function runCanonicalEpisode<S, A>(
     return fail(
       "invalid_actor",
       "actor",
-      `actor() returned invalid seat ${String(finalActor)} at step ${stepsExecuted}.`,
+      `actor() returned invalid seat ${String(finalActor)} at step ${stepsExecuted} (expected 0..${
+        adapter.players - 1
+      } or null).`,
       stepsExecuted,
       undefined,
       initialCanon,
@@ -491,7 +538,6 @@ export function runCanonicalEpisode<S, A>(
     );
   }
 
-  // Check if non-terminal state has empty legal() immediately after final step
   try {
     const finalLegal = adapter.legal(state);
     if (!Array.isArray(finalLegal) || finalLegal.length === 0) {
@@ -505,14 +551,17 @@ export function runCanonicalEpisode<S, A>(
         lastCanon
       );
     }
+    // Always validate action keys regardless of evidence_level (P1-8 fix)
+    const finalKeys = resolveActionKeys(state, finalLegal, adapter.actionKey?.bind(adapter));
     if (needTranscript) {
-      const finalKeys = resolveActionKeys(state, finalLegal, adapter.actionKey?.bind(adapter));
       transcript.push({
         step: stepsExecuted,
         actor: finalActor,
         canonical_state: lastCanon,
         sorted_legal_keys:
-          req.evidence_level === "canonical_debug" ? [...finalKeys].sort() : undefined,
+          req.evidence_level === "canonical_debug"
+            ? [...finalKeys].sort(compareCodePoints)
+            : undefined,
       });
     }
   } catch (err) {
@@ -520,8 +569,8 @@ export function runCanonicalEpisode<S, A>(
       err instanceof DuplicateActionKeyError ? "duplicate_action_key" : "exception";
     return fail(
       kind,
-      "legal",
-      `post-step legal() failed at step ${stepsExecuted}: ${
+      "actionKey",
+      `actionKey resolution failed at step ${stepsExecuted}: ${
         err instanceof Error ? err.message : String(err)
       }`,
       stepsExecuted,
@@ -531,7 +580,6 @@ export function runCanonicalEpisode<S, A>(
     );
   }
 
-  // Only declare stall_limit if we actually exhausted max_steps!
   if (stepsExecuted >= req.max_steps) {
     return {
       request_id: req.request_id,
@@ -544,7 +592,7 @@ export function runCanonicalEpisode<S, A>(
       decisions: needDecisions ? decisions : undefined,
       failure: {
         kind: "stall_limit",
-        signature: `stall_limit|max_steps|#`,
+        signature: "stall_limit|max_steps|#",
         message: `Game exceeded max_steps=${req.max_steps} without reaching terminal state.`,
         step: stepsExecuted,
       },
@@ -552,8 +600,8 @@ export function runCanonicalEpisode<S, A>(
       initial_canonical_state: initialCanon,
       final_canonical_state: lastCanon,
       transcript: needTranscript ? transcript : undefined,
-      offered_counts: offeredCounts,
-      selected_counts: selectedCounts,
+      offered_counts: mapToPlainCounts(offeredMap),
+      selected_counts: mapToPlainCounts(selectedMap),
     };
   }
 
@@ -570,8 +618,8 @@ export function runCanonicalEpisode<S, A>(
     initial_canonical_state: initialCanon,
     final_canonical_state: lastCanon,
     transcript: needTranscript ? transcript : undefined,
-    offered_counts: offeredCounts,
-    selected_counts: selectedCounts,
+    offered_counts: mapToPlainCounts(offeredMap),
+    selected_counts: mapToPlainCounts(selectedMap),
   };
 }
 
@@ -586,8 +634,8 @@ function finalizeTerminal<S, A>(
   initialCanon: string | undefined,
   lastCanon: string | undefined,
   transcript: StepEvidence[],
-  offeredCounts: Record<string, number> | undefined,
-  selectedCounts: Record<string, number> | undefined,
+  offeredMap: Map<string, number> | undefined,
+  selectedMap: Map<string, number> | undefined,
   needDecisions: boolean,
   needTranscript: boolean,
   needCanonical: boolean,
@@ -647,7 +695,7 @@ function finalizeTerminal<S, A>(
     initial_canonical_state: initialCanon,
     final_canonical_state: lastCanon,
     transcript: needTranscript ? transcript : undefined,
-    offered_counts: offeredCounts,
-    selected_counts: selectedCounts,
+    offered_counts: mapToPlainCounts(offeredMap),
+    selected_counts: mapToPlainCounts(selectedMap),
   };
 }

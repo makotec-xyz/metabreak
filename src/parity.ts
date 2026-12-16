@@ -1,15 +1,20 @@
-import type { ExactDecision, Outcome, PortableAdapter } from "./adapter.js";
+import type { ExactDecision, PortableAdapter, RandomnessMode } from "./adapter.js";
 import { type EpisodeExecutor, LocalEpisodeExecutor } from "./executor.js";
-import type { EpisodeExecutionResult, StepEvidence } from "./protocol.js";
+import { type EpisodeExecutionResult, ProtocolError, type StepEvidence } from "./protocol.js";
 import { mixSeed } from "./rng.js";
 import { round2 } from "./stats.js";
+
+const SUPPORTED_PARITY_RANDOMNESS = new Set<RandomnessMode>(["deterministic", "seeded"]);
 
 export type ParityDivergenceCategory =
   | "initial_state_mismatch"
   | "actor_mismatch"
   | "legal_set_mismatch"
+  | "chosen_key_mismatch"
   | "step_state_mismatch"
+  | "transcript_length_mismatch"
   | "decision_rejected"
+  | "failure_mismatch"
   | "outcome_mismatch"
   | "status_mismatch";
 
@@ -58,7 +63,7 @@ function asExecutor(target: EpisodeExecutor | PortableAdapter): {
   return { executor: new LocalEpisodeExecutor(target as PortableAdapter), owned: true };
 }
 
-function arraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+function arraysEqualStr(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
   if (!a && !b) return true;
   if (!a || !b) return false;
   if (a.length !== b.length) return false;
@@ -68,18 +73,10 @@ function arraysEqual(a: readonly string[] | undefined, b: readonly string[] | un
   return true;
 }
 
-function outcomesEqual(a: Outcome | null, b: Outcome | null): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  if (a.scores.length !== b.scores.length) return false;
-  for (let i = 0; i < a.scores.length; i++) {
-    if (a.scores[i] !== b.scores[i]) return false;
-  }
-  const wa = a.winners ?? [];
-  const wb = b.winners ?? [];
-  if (wa.length !== wb.length) return false;
-  for (let i = 0; i < wa.length; i++) {
-    if (wa[i] !== wb[i]) return false;
+function arraysEqualNum(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
   }
   return true;
 }
@@ -92,11 +89,19 @@ interface RawComparison {
   accel_detail: unknown;
 }
 
+/**
+ * P0-3 fix: compares FULL canonical evidence — initial state, every step's actor,
+ * canonicalState, sorted legal key set, chosen semantic key, transcript length,
+ * executed step count, status, failure identity (kind + signature), derived winners,
+ * and terminal scores. Rejects missing required evidence.
+ */
 function compareCanonicalEpisodes(
   auth: EpisodeExecutionResult,
   accel: EpisodeExecutionResult
 ): RawComparison | null {
-  if (auth.initial_canonical_state !== accel.initial_canonical_state) {
+  if (
+    auth.initial_canonical_state !== accel.initial_canonical_state
+  ) {
     return {
       category: "initial_state_mismatch",
       step: 0,
@@ -113,7 +118,7 @@ function compareCanonicalEpisodes(
   for (let i = 0; i < minLen; i++) {
     const sa = ta[i];
     const sb = tb[i];
-    if (sa.actor !== sb.actor) {
+    if (sa.step !== sb.step || sa.actor !== sb.actor) {
       return {
         category: "actor_mismatch",
         step: sa.step,
@@ -131,13 +136,24 @@ function compareCanonicalEpisodes(
         accel_detail: sb.canonical_state,
       };
     }
-    if (!arraysEqual(sa.sorted_legal_keys, sb.sorted_legal_keys)) {
+    if (!arraysEqualStr(sa.sorted_legal_keys, sb.sorted_legal_keys)) {
       return {
         category: "legal_set_mismatch",
         step: sa.step,
         message: `Sorted legal action key set diverged at step ${sa.step}.`,
         auth_detail: sa.sorted_legal_keys,
         accel_detail: sb.sorted_legal_keys,
+      };
+    }
+    if (sa.chosen_key !== sb.chosen_key) {
+      return {
+        category: "chosen_key_mismatch",
+        step: sa.step,
+        message: `Chosen semantic key diverged at step ${sa.step}: auth="${String(
+          sa.chosen_key
+        )}" vs accel="${String(sb.chosen_key)}".`,
+        auth_detail: sa.chosen_key,
+        accel_detail: sb.chosen_key,
       };
     }
   }
@@ -157,14 +173,39 @@ function compareCanonicalEpisodes(
     };
   }
 
-  if (auth.status !== accel.status) {
+  if (ta.length !== tb.length) {
+    return {
+      category: "transcript_length_mismatch",
+      step: minLen,
+      message: `Transcript length diverged: auth=${ta.length} frames vs accel=${tb.length} frames.`,
+      auth_detail: ta.length,
+      accel_detail: tb.length,
+    };
+  }
+
+  if (auth.status !== accel.status || auth.steps !== accel.steps) {
     return {
       category: "status_mismatch",
       step: Math.min(auth.steps, accel.steps),
-      message: `Episode status diverged: auth=${auth.status} vs accel=${accel.status}.`,
-      auth_detail: auth.status,
-      accel_detail: accel.status,
+      message: `Episode status/steps diverged: auth=${auth.status}@${auth.steps} vs accel=${accel.status}@${accel.steps}.`,
+      auth_detail: { status: auth.status, steps: auth.steps },
+      accel_detail: { status: accel.status, steps: accel.steps },
     };
+  }
+
+  if (auth.status === "failure" && accel.status === "failure") {
+    if (
+      auth.failure?.kind !== accel.failure?.kind ||
+      auth.failure?.signature !== accel.failure?.signature
+    ) {
+      return {
+        category: "failure_mismatch",
+        step: Math.min(auth.failure?.step ?? 0, accel.failure?.step ?? 0),
+        message: `Failure identity diverged: auth=${auth.failure?.kind} vs accel=${accel.failure?.kind}.`,
+        auth_detail: auth.failure,
+        accel_detail: accel.failure,
+      };
+    }
   }
 
   if (auth.final_canonical_state !== accel.final_canonical_state) {
@@ -177,11 +218,26 @@ function compareCanonicalEpisodes(
     };
   }
 
-  if (!outcomesEqual(auth.outcome, accel.outcome)) {
+  // Compare DERIVED winners (never equate omitted winners with explicit winners: [])
+  if (!arraysEqualNum(auth.winners, accel.winners)) {
     return {
       category: "outcome_mismatch",
       step: auth.steps,
-      message: `Terminal outcome diverged at step ${auth.steps}.`,
+      message: `Derived winners diverged at step ${auth.steps}: auth=${JSON.stringify(
+        auth.winners
+      )} vs accel=${JSON.stringify(accel.winners)}.`,
+      auth_detail: { outcome: auth.outcome, winners: auth.winners },
+      accel_detail: { outcome: accel.outcome, winners: accel.winners },
+    };
+  }
+
+  const sa = auth.outcome?.scores ?? null;
+  const sb = accel.outcome?.scores ?? null;
+  if ((sa === null) !== (sb === null) || (sa && sb && !arraysEqualNum(sa, sb))) {
+    return {
+      category: "outcome_mismatch",
+      step: auth.steps,
+      message: `Terminal scores diverged at step ${auth.steps}.`,
       auth_detail: auth.outcome,
       accel_detail: accel.outcome,
     };
@@ -190,6 +246,7 @@ function compareCanonicalEpisodes(
   return null;
 }
 
+/** P0-2 fix: drain full single-request iterator! */
 async function runOne(
   executor: EpisodeExecutor,
   seed: number,
@@ -197,6 +254,7 @@ async function runOne(
   maxSteps: number,
   tag: string
 ): Promise<EpisodeExecutionResult> {
+  const results: EpisodeExecutionResult[] = [];
   for await (const res of executor.execute([
     {
       request_id: tag,
@@ -207,9 +265,12 @@ async function runOne(
       decisions: [...decisions],
     },
   ])) {
-    return res;
+    results.push(res);
   }
-  throw new Error(`Parity executor returned no result for ${tag}.`);
+  if (results.length !== 1) {
+    throw new ProtocolError(`Parity executor expected 1 result for ${tag}, got ${results.length}.`);
+  }
+  return results[0];
 }
 
 async function shrinkParityDivergence(
@@ -221,7 +282,6 @@ async function shrinkParityDivergence(
   maxSteps: number
 ): Promise<ExactDecision[]> {
   if (decisions.length <= 1) return [...decisions];
-  // Binary search shortest prefix that still triggers the exact same divergence category
   let lo = 0;
   let hi = decisions.length;
   let best = [...decisions];
@@ -244,14 +304,32 @@ async function shrinkParityDivergence(
 
 /**
  * Differential parity verifier between an authoritative game engine and an accelerator.
- * Fails closed unless BOTH subjects declare `actionKey`, `canonicalState`, and a valid
- * randomness mode (`deterministic` | `seeded` | `tape_driven`).
+ * Fails closed unless BOTH subjects declare `actionKey`, `canonicalState`, and a
+ * supported randomness mode (`deterministic` | `seeded`; `tape_driven` fails closed
+ * until chance-tape protocol is implemented).
  */
 export async function runParity(
   authoritative: EpisodeExecutor | PortableAdapter,
   accelerator: EpisodeExecutor | PortableAdapter,
   options: ParityOptions = {}
 ): Promise<ParityReport> {
+  const maxGames = options.maxGames ?? 50;
+  const maxSteps = options.maxSteps ?? 200;
+  const seedStart = options.seedStart ?? 1;
+  const batchSize = Math.max(1, Math.min(32, options.batchSize ?? 16));
+  const maxDivergences = options.maxDivergences ?? 5;
+
+  // P0-4 fix: validate budgets strictly
+  if (!Number.isInteger(maxGames) || maxGames < 1) {
+    throw new Error(`Parity maxGames must be an integer >= 1, got ${maxGames}.`);
+  }
+  if (!Number.isInteger(maxDivergences) || maxDivergences < 1) {
+    throw new Error(`Parity maxDivergences must be an integer >= 1, got ${maxDivergences}.`);
+  }
+  if (!Number.isInteger(maxSteps) || maxSteps < 1) {
+    throw new Error(`Parity maxSteps must be an integer >= 1, got ${maxSteps}.`);
+  }
+
   const { executor: authExec, owned: ownAuth } = asExecutor(authoritative);
   const { executor: accelExec, owned: ownAccel } = asExecutor(accelerator);
 
@@ -259,7 +337,6 @@ export async function runParity(
     const authCaps = authExec.capabilities();
     const accelCaps = accelExec.capabilities();
 
-    // P0 fail-closed capability gates
     if (!authCaps.has_action_key || !authCaps.has_canonical_state) {
       throw new Error(
         `Authoritative subject "${authCaps.name}" must implement PortableAdapter (actionKey + canonicalState) for metabreak parity.`
@@ -275,9 +352,21 @@ export async function runParity(
         `Player count mismatch: authoritative=${authCaps.players} vs accelerator=${accelCaps.players}.`
       );
     }
-    if (!authCaps.randomness || !accelCaps.randomness) {
+
+    // P1-3 fix: enforce exact enum & fail closed on unimplemented tape_driven!
+    if (authCaps.randomness === "tape_driven" || accelCaps.randomness === "tape_driven") {
       throw new Error(
-        `Parity requires both subjects to declare randomness mode ("deterministic" | "seeded" | "tape_driven"). Got auth=${String(
+        `Randomness mode "tape_driven" is not yet supported in parity (chance-tape exchange protocol is unimplemented).`
+      );
+    }
+    if (
+      !authCaps.randomness ||
+      !accelCaps.randomness ||
+      !SUPPORTED_PARITY_RANDOMNESS.has(authCaps.randomness) ||
+      !SUPPORTED_PARITY_RANDOMNESS.has(accelCaps.randomness)
+    ) {
+      throw new Error(
+        `Parity requires both subjects to declare a supported randomness mode ("deterministic" | "seeded"). Got auth=${String(
           authCaps.randomness
         )}, accel=${String(accelCaps.randomness)}.`
       );
@@ -287,12 +376,6 @@ export async function runParity(
         `Incompatible randomness modes for parity: auth="${authCaps.randomness}" vs accel="${accelCaps.randomness}".`
       );
     }
-
-    const maxGames = options.maxGames ?? 50;
-    const maxSteps = options.maxSteps ?? 200;
-    const seedStart = options.seedStart ?? 1;
-    const batchSize = Math.max(1, Math.min(32, options.batchSize ?? 16));
-    const maxDivergences = options.maxDivergences ?? 5;
 
     const t0 = performance.now();
     let gamesChecked = 0;
@@ -319,6 +402,11 @@ export async function runParity(
       for await (const r of authExec.execute(authReqs)) {
         authResults.push(r);
       }
+      if (authResults.length !== authReqs.length) {
+        throw new ProtocolError(
+          `Authoritative executor returned ${authResults.length}/${authReqs.length} results.`
+        );
+      }
       authResults.sort((a, b) => a.seed - b.seed);
 
       const accelReqs = authResults.map((ar) => ({
@@ -333,6 +421,11 @@ export async function runParity(
       const accelResults: EpisodeExecutionResult[] = [];
       for await (const r of accelExec.execute(accelReqs)) {
         accelResults.push(r);
+      }
+      if (accelResults.length !== accelReqs.length) {
+        throw new ProtocolError(
+          `Accelerator executor returned ${accelResults.length}/${accelReqs.length} results.`
+        );
       }
       accelResults.sort((a, b) => a.seed - b.seed);
 
@@ -381,7 +474,8 @@ export async function runParity(
       games_checked: gamesChecked,
       total_steps_checked: totalStepsChecked,
       elapsed_ms: round2(Math.max(0.1, performance.now() - t0)),
-      passed: divergences.length === 0,
+      // P0-4 fix: forbid passed=true when gamesChecked === 0!
+      passed: gamesChecked > 0 && divergences.length === 0,
       divergences,
     };
   } finally {

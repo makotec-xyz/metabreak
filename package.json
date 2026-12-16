@@ -18,6 +18,7 @@
   "files": [
     "dist",
     "schemas",
+    "workers",
     "examples",
     "README.md",
     "LICENSE"

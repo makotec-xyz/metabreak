@@ -1,8 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import net from "node:net";
-import type { PortableAdapter } from "./adapter.js";
-import { runCanonicalEpisode } from "./episode.js";
+import type { FailureKind, PortableAdapter, RandomnessMode } from "./adapter.js";
+import { runCanonicalEpisode, validateOutcome } from "./episode.js";
 import {
   type EpisodeExecutionResult,
   type EpisodeRequest,
@@ -15,6 +15,23 @@ import {
 } from "./protocol.js";
 import { GOLDEN_MULBERRY32_VECTORS, SeededRng } from "./rng.js";
 
+const VALID_RANDOMNESS_MODES = new Set<RandomnessMode>(["deterministic", "seeded", "tape_driven"]);
+const VALID_FAILURE_KINDS = new Set<FailureKind>([
+  "exception",
+  "empty_legal_non_terminal",
+  "invalid_actor",
+  "invalid_outcome",
+  "duplicate_action_key",
+  "non_deterministic",
+  "stall_limit",
+  "protocol_error",
+]);
+
+export interface CloseResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+}
+
 export interface EpisodeExecutor {
   capabilities(): WorkerCapabilities;
   execute(
@@ -22,7 +39,118 @@ export interface EpisodeExecutor {
     signal?: AbortSignal
   ): AsyncIterable<EpisodeExecutionResult>;
   runRngSelfTest?(seeds: readonly number[]): Promise<RngVectorResult[]>;
-  close(): Promise<void>;
+  lastBatchWasCancelled?(): boolean;
+  close(): Promise<CloseResult>;
+}
+
+/**
+ * Validates every untrusted worker EpisodeExecutionResult against its originating
+ * EpisodeRequest and worker capabilities before yielding (P0-1 fail-closed gate).
+ */
+export function validateEpisodeResult(
+  raw: unknown,
+  req: EpisodeRequest,
+  caps: WorkerCapabilities
+): EpisodeExecutionResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ProtocolError(`Worker returned non-object result for request "${req.request_id}".`);
+  }
+  const r = raw as Record<string, unknown>;
+  if (r.request_id !== req.request_id) {
+    throw new ProtocolError(
+      `Nested result request_id="${String(r.request_id)}" does not match envelope "${req.request_id}".`
+    );
+  }
+  if (r.seed !== req.seed) {
+    throw new ProtocolError(
+      `Nested result seed=${String(r.seed)} does not match requested seed=${req.seed}.`
+    );
+  }
+  if (r.status !== "terminal" && r.status !== "failure" && r.status !== "incomplete") {
+    throw new ProtocolError(`Invalid result status="${String(r.status)}" for "${req.request_id}".`);
+  }
+  if (
+    typeof r.steps !== "number" ||
+    !Number.isInteger(r.steps) ||
+    r.steps < 0 ||
+    r.steps > req.max_steps
+  ) {
+    throw new ProtocolError(
+      `Invalid result steps=${String(r.steps)} (expected integer 0..${req.max_steps}).`
+    );
+  }
+  if (!Array.isArray(r.winners)) {
+    throw new ProtocolError(`Result winners must be an array for "${req.request_id}".`);
+  }
+  const seenW = new Set<number>();
+  for (const w of r.winners) {
+    if (typeof w !== "number" || !Number.isInteger(w) || w < 0 || w >= caps.players || seenW.has(w)) {
+      throw new ProtocolError(`Invalid/duplicate winner index ${String(w)} in result "${req.request_id}".`);
+    }
+    seenW.add(w);
+  }
+
+  if (r.status === "terminal") {
+    const outErr = validateOutcome(r.outcome as EpisodeExecutionResult["outcome"], caps.players);
+    if (outErr) {
+      throw new ProtocolError(`Terminal result has invalid outcome: ${outErr}`);
+    }
+  } else if (r.outcome !== null && r.outcome !== undefined) {
+    throw new ProtocolError(`Non-terminal result (${r.status}) must have null outcome.`);
+  }
+
+  if (r.status === "failure") {
+    const f = r.failure as Record<string, unknown> | undefined;
+    if (
+      !f ||
+      typeof f !== "object" ||
+      typeof f.kind !== "string" ||
+      !VALID_FAILURE_KINDS.has(f.kind as FailureKind) ||
+      typeof f.signature !== "string" ||
+      typeof f.message !== "string" ||
+      typeof f.step !== "number" ||
+      !Number.isInteger(f.step)
+    ) {
+      throw new ProtocolError(`Failure result "${req.request_id}" has malformed failure payload.`);
+    }
+  }
+
+  if (req.evidence_level !== "summary") {
+    if (!Array.isArray(r.decisions)) {
+      throw new ProtocolError(`Result "${req.request_id}" missing required decisions[] for evidence_level="${req.evidence_level}".`);
+    }
+    for (const d of r.decisions) {
+      if (
+        !d ||
+        typeof d !== "object" ||
+        typeof (d as Record<string, unknown>).actor !== "number" ||
+        !Number.isInteger((d as Record<string, unknown>).actor) ||
+        typeof (d as Record<string, unknown>).key !== "string" ||
+        ((d as Record<string, unknown>).key as string).length === 0
+      ) {
+        throw new ProtocolError(`Result "${req.request_id}" contains malformed decision entry.`);
+      }
+    }
+  }
+
+  const isResetFailure =
+    r.status === "failure" &&
+    r.failure &&
+    typeof r.failure === "object" &&
+    (r.failure as Record<string, unknown>).step === 0;
+
+  if (
+    (req.evidence_level === "transcript" || req.evidence_level === "canonical_debug") &&
+    !isResetFailure
+  ) {
+    if (!Array.isArray(r.transcript) || typeof r.initial_canonical_state !== "string" || typeof r.final_canonical_state !== "string") {
+      throw new ProtocolError(
+        `Result "${req.request_id}" missing required transcript/canonical states for evidence_level="${req.evidence_level}".`
+      );
+    }
+  }
+
+  return r as unknown as EpisodeExecutionResult;
 }
 
 export class LocalEpisodeExecutor<S = unknown, A = unknown> implements EpisodeExecutor {
@@ -54,6 +182,7 @@ export class LocalEpisodeExecutor<S = unknown, A = unknown> implements EpisodeEx
     requests: readonly EpisodeRequest[],
     signal?: AbortSignal
   ): AsyncIterable<EpisodeExecutionResult> {
+    if (signal?.aborted) return;
     for (const req of requests) {
       if (signal?.aborted) break;
       yield runCanonicalEpisode(this.adapter, req);
@@ -76,27 +205,22 @@ export class LocalEpisodeExecutor<S = unknown, A = unknown> implements EpisodeEx
     });
   }
 
-  async close(): Promise<void> {
-    // No external resources for local executor
+  async close(): Promise<CloseResult> {
+    return { exitCode: 0, signal: null };
   }
 }
 
 export interface RemoteWorkerOptions {
-  /** Shell command to start the worker (e.g. "python3 workers/python/metabreak_worker.py ..."). */
   command: string;
-  /** Startup handshake timeout in ms (default: 10000). */
   startupTimeoutMs?: number;
-  /** Per-batch inactivity timeout in ms (default: 30000). */
   batchTimeoutMs?: number;
-  /** Max single NDJSON line length in bytes (default: 8 MiB). */
   maxLineBytes?: number;
   cwd?: string;
 }
 
 /**
- * Persistent remote worker supervisor over ephemeral loopback TCP + bounded UTF-8 NDJSON
+ * Persistent remote worker supervisor over ephemeral loopback TCP + byte-bounded UTF-8 NDJSON
  * + env-var session nonce (`METABREAK_HOST`, `METABREAK_PORT`, `METABREAK_NONCE`).
- * Worker stdout/stderr are drained as logs and never corrupt the protocol.
  */
 export class RemoteWorkerExecutor implements EpisodeExecutor {
   private readonly server: net.Server;
@@ -107,12 +231,16 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
   private readonly maxLineBytes: number;
   private readonly stderrLogs: string[] = [];
 
-  private buffer = "";
+  private rawBuf: Buffer = Buffer.alloc(0);
   private closed = false;
+  private fatalError: Error | null = null;
   private batchCounter = 0;
+  private lastCancelled = false;
+
   private activeBatch: {
     batchId: string;
-    expectedIds: Set<string>;
+    requestsById: Map<string, EpisodeRequest>;
+    hostCancelled: boolean;
     queue: EpisodeExecutionResult[];
     waiter: (() => void) | null;
     done: boolean;
@@ -142,10 +270,12 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
     this.stderrLogs = stderrLogs;
 
     this.socket.on("data", (chunk: Buffer) => this.onData(chunk));
-    this.socket.on("error", (err) => this.failActive(new ProtocolError(`Worker socket error: ${err.message}`)));
+    this.socket.on("error", (err) =>
+      this.terminateWithFatal(new ProtocolError(`Worker socket error: ${err.message}`))
+    );
     this.socket.on("close", () => {
       if (!this.closed) {
-        this.failActive(
+        this.terminateWithFatal(
           new ProtocolError(
             `Worker disconnected unexpectedly. Logs: ${this.stderrLogs.slice(-5).join(" | ")}`
           )
@@ -154,7 +284,7 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
     });
     this.child.on("exit", (code, sig) => {
       if (!this.closed) {
-        this.failActive(
+        this.terminateWithFatal(
           new ProtocolError(
             `Worker process exited unexpectedly (code=${String(code)}, signal=${String(
               sig
@@ -208,7 +338,7 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
       const { socket, caps, leftover } = await new Promise<{
         socket: net.Socket;
         caps: WorkerCapabilities;
-        leftover: string;
+        leftover: Buffer;
       }>((resolve, reject) => {
         const timer = setTimeout(() => {
           reject(
@@ -233,34 +363,46 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
 
         server.once("connection", (sock) => {
           sock.setNoDelay(true);
-          let buf = "";
+          let buf: Buffer = Buffer.alloc(0);
           const onHandshakeData = (chunk: Buffer) => {
-            buf += chunk.toString("utf8");
-            if (buf.length > maxLineBytes) {
-              clearTimeout(timer);
-              sock.destroy();
-              reject(new ProtocolError("Worker handshake exceeded max line size."));
+            buf = Buffer.concat([buf, chunk]);
+            const nl = buf.indexOf(0x0a);
+            if (nl < 0) {
+              if (buf.length > maxLineBytes) {
+                clearTimeout(timer);
+                sock.destroy();
+                reject(new ProtocolError("Worker handshake line exceeded maxLineBytes."));
+              }
               return;
             }
-            const nl = buf.indexOf("\n");
-            if (nl < 0) return;
-            const line = buf.slice(0, nl).trim();
-            const rest = buf.slice(nl + 1);
+            if (nl > maxLineBytes) {
+              clearTimeout(timer);
+              sock.destroy();
+              reject(new ProtocolError("Worker handshake line exceeded maxLineBytes."));
+              return;
+            }
+            const line = buf.subarray(0, nl).toString("utf8").trim();
+            const rest = buf.subarray(nl + 1);
             sock.off("data", onHandshakeData);
             clearTimeout(timer);
 
-            let msg: WorkerToHostMessage;
+            let parsed: unknown;
             try {
-              msg = JSON.parse(line) as WorkerToHostMessage;
+              parsed = JSON.parse(line);
             } catch (err) {
               sock.destroy();
               reject(new ProtocolError(`Invalid JSON in worker hello: ${String(err)}`));
               return;
             }
-
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              sock.destroy();
+              reject(new ProtocolError("Worker hello must be a JSON object."));
+              return;
+            }
+            const msg = parsed as Record<string, unknown>;
             if (msg.type !== "hello") {
               sock.destroy();
-              reject(new ProtocolError(`Expected worker 'hello', got '${String((msg as { type?: unknown }).type)}'.`));
+              reject(new ProtocolError(`Expected worker 'hello', got '${String(msg.type)}'.`));
               return;
             }
             if (msg.nonce !== nonce) {
@@ -272,20 +414,48 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
               sock.destroy();
               reject(
                 new ProtocolError(
-                  `Unsupported worker protocol_version="${msg.protocol_version}" (expected "${PROTOCOL_VERSION}").`
+                  `Unsupported worker protocol_version="${String(
+                    msg.protocol_version
+                  )}" (expected "${PROTOCOL_VERSION}").`
                 )
               );
               return;
             }
-            if (!msg.capabilities || typeof msg.capabilities.name !== "string" || !Number.isInteger(msg.capabilities.players)) {
+            const rawCaps = msg.capabilities as Record<string, unknown> | undefined;
+            if (
+              !rawCaps ||
+              typeof rawCaps !== "object" ||
+              typeof rawCaps.name !== "string" ||
+              rawCaps.name.length === 0 ||
+              typeof rawCaps.players !== "number" ||
+              !Number.isInteger(rawCaps.players) ||
+              rawCaps.players < 1
+            ) {
               sock.destroy();
               reject(new ProtocolError("Worker hello missing valid capabilities."));
+              return;
+            }
+            if (
+              rawCaps.randomness !== null &&
+              rawCaps.randomness !== undefined &&
+              !VALID_RANDOMNESS_MODES.has(rawCaps.randomness as RandomnessMode)
+            ) {
+              sock.destroy();
+              reject(
+                new ProtocolError(
+                  `Worker declared invalid randomness="${String(rawCaps.randomness)}".`
+                )
+              );
               return;
             }
 
             const readyMsg: HostToWorkerMessage = { type: "ready" };
             sock.write(JSON.stringify(readyMsg) + "\n");
-            resolve({ socket: sock, caps: msg.capabilities, leftover: rest });
+            resolve({
+              socket: sock,
+              caps: rawCaps as unknown as WorkerCapabilities,
+              leftover: rest,
+            });
           };
           sock.on("data", onHandshakeData);
         });
@@ -301,7 +471,7 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
         stderrLogs
       );
       if (leftover.length > 0) {
-        exec.onData(Buffer.from(leftover, "utf8"));
+        exec.onData(leftover);
       }
       return exec;
     } catch (err) {
@@ -315,12 +485,19 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
     return this.caps;
   }
 
+  lastBatchWasCancelled(): boolean {
+    return this.lastCancelled;
+  }
+
   private send(msg: HostToWorkerMessage): void {
+    if (this.fatalError) throw this.fatalError;
     if (this.closed) throw new ProtocolError("Cannot send to closed worker.");
     this.socket.write(JSON.stringify(msg) + "\n");
   }
 
-  private failActive(err: Error): void {
+  private terminateWithFatal(err: Error): void {
+    if (!this.fatalError) this.fatalError = err;
+    this.rawBuf = Buffer.alloc(0);
     if (this.activeBatch) {
       this.activeBatch.error = err;
       this.activeBatch.done = true;
@@ -331,61 +508,114 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
       this.rngWaiter.reject(err);
       this.rngWaiter = null;
     }
+    if (!this.closed) {
+      this.socket.destroy();
+    }
   }
 
   private onData(chunk: Buffer): void {
-    this.buffer += chunk.toString("utf8");
-    if (this.buffer.length > this.maxLineBytes) {
-      this.failActive(new ProtocolError("Worker NDJSON frame exceeded maxLineBytes."));
-      return;
-    }
-    let nl = this.buffer.indexOf("\n");
+    if (this.fatalError) return;
+    this.rawBuf = Buffer.concat([this.rawBuf, chunk]);
+
+    let nl = this.rawBuf.indexOf(0x0a);
     while (nl >= 0) {
-      const line = this.buffer.slice(0, nl).trim();
-      this.buffer = this.buffer.slice(nl + 1);
+      if (nl > this.maxLineBytes) {
+        this.terminateWithFatal(
+          new ProtocolError(`Worker NDJSON line exceeded maxLineBytes (${this.maxLineBytes}).`)
+        );
+        return;
+      }
+      const lineBytes = this.rawBuf.subarray(0, nl);
+      this.rawBuf = this.rawBuf.subarray(nl + 1);
+      const line = lineBytes.toString("utf8").trim();
       if (line.length > 0) {
         this.handleLine(line);
+        if (this.fatalError) return;
       }
-      nl = this.buffer.indexOf("\n");
+      nl = this.rawBuf.indexOf(0x0a);
+    }
+
+    if (this.rawBuf.length > this.maxLineBytes) {
+      this.terminateWithFatal(
+        new ProtocolError(`Worker NDJSON incomplete line exceeded maxLineBytes (${this.maxLineBytes}).`)
+      );
     }
   }
 
   private handleLine(line: string): void {
-    let msg: WorkerToHostMessage;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(line) as WorkerToHostMessage;
+      parsed = JSON.parse(line);
     } catch (err) {
-      this.failActive(new ProtocolError(`Malformed NDJSON from worker: ${String(err)}`));
+      this.terminateWithFatal(new ProtocolError(`Malformed NDJSON from worker: ${String(err)}`));
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      this.terminateWithFatal(new ProtocolError("Worker NDJSON message must be a JSON object."));
+      return;
+    }
+    const msg = parsed as WorkerToHostMessage;
+    if (typeof (msg as { type?: unknown }).type !== "string") {
+      this.terminateWithFatal(new ProtocolError("Worker NDJSON message missing string 'type'."));
       return;
     }
 
     if (msg.type === "episode_result") {
       if (!this.activeBatch || msg.batch_id !== this.activeBatch.batchId) {
-        this.failActive(
-          new ProtocolError(`Unexpected episode_result for batch_id="${msg.batch_id}".`)
+        this.terminateWithFatal(
+          new ProtocolError(`Unexpected episode_result for batch_id="${String(msg.batch_id)}".`)
         );
         return;
       }
-      if (!this.activeBatch.expectedIds.has(msg.request_id)) {
-        this.failActive(
-          new ProtocolError(`Unexpected/duplicate request_id="${msg.request_id}" in batch "${msg.batch_id}".`)
+      const origReq = this.activeBatch.requestsById.get(msg.request_id);
+      if (!origReq) {
+        this.terminateWithFatal(
+          new ProtocolError(
+            `Unexpected/duplicate request_id="${String(msg.request_id)}" in batch "${msg.batch_id}".`
+          )
         );
         return;
       }
-      this.activeBatch.expectedIds.delete(msg.request_id);
-      this.activeBatch.queue.push(msg.result);
+      let validated: EpisodeExecutionResult;
+      try {
+        validated = validateEpisodeResult(msg.result, origReq, this.caps);
+      } catch (err) {
+        this.terminateWithFatal(
+          err instanceof ProtocolError ? err : new ProtocolError(String(err))
+        );
+        return;
+      }
+      this.activeBatch.requestsById.delete(msg.request_id);
+      this.activeBatch.queue.push(validated);
       this.activeBatch.waiter?.();
       this.activeBatch.waiter = null;
       return;
     }
 
     if (msg.type === "batch_done") {
-      if (!this.activeBatch || msg.batch_id !== this.activeBatch.batchId) return;
-      if (!msg.cancelled && this.activeBatch.expectedIds.size > 0) {
-        this.activeBatch.error = new ProtocolError(
-          `Worker sent batch_done with ${this.activeBatch.expectedIds.size} missing episode results.`
+      if (!this.activeBatch || msg.batch_id !== this.activeBatch.batchId) {
+        this.terminateWithFatal(
+          new ProtocolError(`Unexpected batch_done for batch_id="${String(msg.batch_id)}".`)
         );
+        return;
       }
+      const workerClaimedCancelled = msg.cancelled === true;
+      // P0-4: reject unsolicited cancelled:true when host never cancelled!
+      if (workerClaimedCancelled && !this.activeBatch.hostCancelled) {
+        this.terminateWithFatal(
+          new ProtocolError(`Worker sent unsolicited batch_done(cancelled=true) for "${msg.batch_id}".`)
+        );
+        return;
+      }
+      if (!workerClaimedCancelled && this.activeBatch.requestsById.size > 0) {
+        this.terminateWithFatal(
+          new ProtocolError(
+            `Worker sent batch_done with ${this.activeBatch.requestsById.size} missing episode results.`
+          )
+        );
+        return;
+      }
+      this.lastCancelled = workerClaimedCancelled;
       this.activeBatch.done = true;
       this.activeBatch.waiter?.();
       this.activeBatch.waiter = null;
@@ -393,33 +623,57 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
     }
 
     if (msg.type === "rng_test_result") {
-      if (this.rngWaiter) {
+      if (this.rngWaiter && Array.isArray(msg.vectors)) {
         const w = this.rngWaiter;
         this.rngWaiter = null;
         w.resolve(msg.vectors);
+      } else {
+        this.terminateWithFatal(new ProtocolError("Unexpected or malformed rng_test_result."));
       }
       return;
     }
 
     if (msg.type === "error") {
-      this.failActive(new ProtocolError(`Worker protocol error: ${msg.message}`));
+      this.terminateWithFatal(
+        new ProtocolError(`Worker protocol error: ${String(msg.message ?? "unknown")}`)
+      );
+      return;
     }
+
+    this.terminateWithFatal(
+      new ProtocolError(`Unknown worker message type "${String((msg as { type?: unknown }).type)}".`)
+    );
   }
 
   async *execute(
     requests: readonly EpisodeRequest[],
     signal?: AbortSignal
   ): AsyncIterable<EpisodeExecutionResult> {
+    if (this.fatalError) throw this.fatalError;
     if (requests.length === 0) return;
+    // P1-13: check pre-aborted signal before dispatch!
+    if (signal?.aborted) {
+      this.lastCancelled = true;
+      return;
+    }
     if (this.activeBatch) {
       throw new ProtocolError("Concurrent execute() calls on the same worker are not supported.");
     }
 
     const batchId = `b-${++this.batchCounter}`;
-    const expectedIds = new Set(requests.map((r) => r.request_id));
+    const requestsById = new Map<string, EpisodeRequest>();
+    for (const r of requests) {
+      if (requestsById.has(r.request_id)) {
+        throw new ProtocolError(`Duplicate request_id "${r.request_id}" in batch.`);
+      }
+      requestsById.set(r.request_id, r);
+    }
+
+    this.lastCancelled = false;
     this.activeBatch = {
       batchId,
-      expectedIds,
+      requestsById,
+      hostCancelled: false,
       queue: [],
       waiter: null,
       done: false,
@@ -427,6 +681,9 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
     };
 
     const onAbort = () => {
+      if (this.activeBatch && this.activeBatch.batchId === batchId) {
+        this.activeBatch.hostCancelled = true;
+      }
       try {
         this.send({ type: "cancel", batch_id: batchId });
       } catch {
@@ -450,7 +707,12 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
         }
         await new Promise<void>((resolve, reject) => {
           const timer = setTimeout(() => {
-            reject(new ProtocolError(`Worker batch "${batchId}" timed out after ${this.batchTimeoutMs}ms.`));
+            const timeoutErr = new ProtocolError(
+              `Worker batch "${batchId}" timed out after ${this.batchTimeoutMs}ms.`
+            );
+            // P1-13: invalidate session on timeout so timed-out batch can never contaminate next batch
+            this.terminateWithFatal(timeoutErr);
+            reject(timeoutErr);
           }, this.batchTimeoutMs);
           this.activeBatch!.waiter = () => {
             clearTimeout(timer);
@@ -460,15 +722,25 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
       }
     } finally {
       signal?.removeEventListener("abort", onAbort);
+      const stillPending = this.activeBatch && !this.activeBatch.done && !this.activeBatch.error;
       this.activeBatch = null;
+      if (stillPending) {
+        // Caller broke out of iterator early before batch_done — invalidate session to prevent protocol desync
+        this.terminateWithFatal(
+          new ProtocolError(`Batch "${batchId}" was abandoned before batch_done.`)
+        );
+      }
     }
   }
 
   async runRngSelfTest(seeds: readonly number[]): Promise<RngVectorResult[]> {
+    if (this.fatalError) throw this.fatalError;
     return new Promise<RngVectorResult[]>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.rngWaiter = null;
-        reject(new ProtocolError("Worker rng_test timed out."));
+        const err = new ProtocolError("Worker rng_test timed out.");
+        this.terminateWithFatal(err);
+        reject(err);
       }, 5000);
       this.rngWaiter = {
         resolve: (v) => {
@@ -484,31 +756,36 @@ export class RemoteWorkerExecutor implements EpisodeExecutor {
     });
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  async close(): Promise<CloseResult> {
+    if (this.closed) {
+      return { exitCode: this.child.exitCode, signal: this.child.signalCode };
+    }
     this.closed = true;
     try {
-      this.socket.write(JSON.stringify({ type: "shutdown" } satisfies HostToWorkerMessage) + "\n");
+      if (!this.socket.destroyed) {
+        this.socket.write(JSON.stringify({ type: "shutdown" } satisfies HostToWorkerMessage) + "\n");
+      }
     } catch {
       // ignore
     }
-    await new Promise<void>((resolve) => {
+    const res = await new Promise<CloseResult>((resolve) => {
       const timer = setTimeout(() => {
         this.child.kill("SIGKILL");
-        resolve();
+        resolve({ exitCode: this.child.exitCode, signal: "SIGKILL" });
       }, 1500);
-      if (this.child.exitCode !== null) {
+      if (this.child.exitCode !== null || this.child.signalCode !== null) {
         clearTimeout(timer);
-        resolve();
+        resolve({ exitCode: this.child.exitCode, signal: this.child.signalCode });
         return;
       }
-      this.child.once("exit", () => {
+      this.child.once("exit", (code, sig) => {
         clearTimeout(timer);
-        resolve();
+        resolve({ exitCode: code, signal: sig });
       });
     });
     this.socket.destroy();
     this.server.close();
+    return res;
   }
 }
 

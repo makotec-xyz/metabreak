@@ -18,10 +18,12 @@ import re
 import select
 import socket
 import sys
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION = "1"
+MAX_LINE_BYTES = 8 * 1024 * 1024  # 8 MiB per-line byte bound (P1-1)
 
 
 def _imul32(a: int, b: int) -> int:
@@ -29,8 +31,10 @@ def _imul32(a: int, b: int) -> int:
 
 
 def mix_seed(seed: int, salt: int) -> int:
-    mixed = ((seed & 0xFFFFFFFF) ^ (salt & 0xFFFFFFFF)) & 0xFFFFFFFF
-    return _imul32(mixed, 2654435761)
+    """Exact 32-bit avalanche mix matching src/rng.ts."""
+    h = _imul32(((seed & 0xFFFFFFFF) ^ 0x9E3779B9) & 0xFFFFFFFF, 0x85EBCA6B)
+    h = _imul32((h ^ (salt & 0xFFFFFFFF)) & 0xFFFFFFFF, 0xC2B2AE35)
+    return (h ^ (h >> 16)) & 0xFFFFFFFF
 
 
 class SeededRng:
@@ -51,8 +55,34 @@ class SeededRng:
         return (self.next_word() * max_val) >> 32
 
 
+def format_js_float(value: float) -> str:
+    """Formats finite IEEE-754 float matching ES2015 JSON.stringify / Number.toString."""
+    if not math.isfinite(value):
+        raise ValueError(f"Unsupported non-finite float in canonical JSON: {value}")
+    if value == 0.0:
+        return "0"
+    abs_v = abs(value)
+    if value.is_integer() and abs_v < 1e21:
+        return str(int(value))
+    if 1e-6 <= abs_v < 1e21:
+        # Exact shortest decimal representation in fixed notation
+        s = format(Decimal(repr(value)), "f")
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return s
+    # Scientific notation matching JS (e.g., 1e-7, 1e+21 — no leading zero in exponent)
+    s = repr(value)
+    m = re.match(r"^([^eE]+)[eE]([+-])0*(\d+)$", s)
+    if m:
+        mantissa, sign, exp = m.group(1), m.group(2), m.group(3)
+        if "." in mantissa:
+            mantissa = mantissa.rstrip("0").rstrip(".")
+        return f"{mantissa}e{sign}{exp}"
+    return s
+
+
 def canonical_json(value: Any) -> str:
-    """Fail-closed recursively key-sorted canonical JSON matching src/canonical.ts."""
+    """Fail-closed recursively code-point-sorted canonical JSON matching src/canonical.ts."""
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -60,17 +90,13 @@ def canonical_json(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Unsupported non-finite float in canonical JSON: {value}")
-        if value == 0.0:
-            return "0"
-        return json.dumps(value)
+        return format_js_float(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(canonical_json(x) for x in value) + "]"
     if type(value) is dict:
-        keys = sorted(value.keys())
+        keys = sorted(value.keys())  # Unicode code-point order (matches compareCodePoints in TS)
         parts = []
         for k in keys:
             if not isinstance(k, str):
@@ -82,6 +108,11 @@ def canonical_json(value: Any) -> str:
 
 class DuplicateActionKeyError(Exception):
     pass
+
+
+def is_valid_seat(val: Any, players: int) -> bool:
+    """Strict non-bool integer seat check (P1-9 fix)."""
+    return not isinstance(val, bool) and isinstance(val, int) and 0 <= val < players
 
 
 def resolve_action_keys(adapter: Any, state: Any, legal_actions: list[Any]) -> list[str]:
@@ -126,9 +157,13 @@ def validate_outcome(out: Any, players: int) -> str | None:
     if winners is not None:
         if not isinstance(winners, list):
             return "Outcome winners must be a list when provided."
+        seen_w: set[int] = set()
         for w in winners:
-            if isinstance(w, bool) or not isinstance(w, int) or w < 0 or w >= players:
+            if not is_valid_seat(w, players):
                 return f"Outcome winner index out of bounds: {w!r}"
+            if w in seen_w:
+                return f"Outcome winners contains duplicate seat index {w}."
+            seen_w.add(w)
     return None
 
 
@@ -143,8 +178,11 @@ def derive_winners(out: dict[str, Any], players: int) -> list[int]:
 
 
 def build_signature(kind: str, phase: str, msg: str) -> str:
-    norm = re.sub(r"\d+", "#", msg)[:120]
-    return f"{kind}|{phase}|{norm}"
+    """Normalizes ONLY known volatile fields (step/seed/turn/actor), preserving rule IDs (P1-10)."""
+    norm = re.sub(r"\b(step|seed|turn|actor)=\d+", r"\1=#", msg, flags=re.IGNORECASE)
+    norm = re.sub(r"\b(at step|seed|turn)\s+\d+", r"\1 #", norm, flags=re.IGNORECASE)
+    norm = re.sub(r"reset\(\d+\)", "reset(#)", norm)
+    return f"{kind}|{phase}|{norm[:140]}"
 
 
 def run_canonical_episode(adapter: Any, req: dict[str, Any]) -> dict[str, Any]:
@@ -171,7 +209,14 @@ def run_canonical_episode(adapter: Any, req: dict[str, Any]) -> dict[str, Any]:
     players = int(adapter.players)
     hunt_mode = req.get("hunt_mode") or ("solo" if players == 1 else "vs_random")
 
-    def fail(kind: str, phase: str, message: str, step: int, init_c: str | None = None, last_c: str | None = None) -> dict[str, Any]:
+    def fail(
+        kind: str,
+        phase: str,
+        message: str,
+        step: int,
+        init_c: str | None = None,
+        last_c: str | None = None,
+    ) -> dict[str, Any]:
         return {
             "request_id": req_id,
             "seed": seed,
@@ -217,7 +262,14 @@ def run_canonical_episode(adapter: Any, req: dict[str, Any]) -> dict[str, Any]:
         try:
             out = adapter.outcome(state)
         except Exception as exc:
-            return fail("exception", "outcome", f"outcome() threw at step {steps}: {exc}", steps, init_canon, last_canon)
+            return fail(
+                "exception",
+                "outcome",
+                f"outcome() threw at step {steps}: {exc}",
+                steps,
+                init_canon,
+                last_canon,
+            )
         err_msg = validate_outcome(out, players)
         if err_msg:
             return fail("invalid_outcome", "outcome", err_msg, steps, init_canon, last_canon)
@@ -249,21 +301,49 @@ def run_canonical_episode(adapter: Any, req: dict[str, Any]) -> dict[str, Any]:
         try:
             active = adapter.actor(state)
         except Exception as exc:
-            return fail("exception", "actor", f"actor() threw at step {step}: {exc}", step, init_canon, last_canon)
+            return fail(
+                "exception",
+                "actor",
+                f"actor() threw at step {step}: {exc}",
+                step,
+                init_canon,
+                last_canon,
+            )
 
         if active is None:
             return finalize_terminal(step)
 
-        if isinstance(active, bool) or not isinstance(active, int) or active < 0 or active >= players:
-            return fail("invalid_actor", "actor", f"actor() returned invalid seat {active!r} at step {step}.", step, init_canon, last_canon)
+        if not is_valid_seat(active, players):
+            return fail(
+                "invalid_actor",
+                "actor",
+                f"actor() returned invalid seat {active!r} at step {step} (expected 0..{players - 1} or None).",
+                step,
+                init_canon,
+                last_canon,
+            )
 
         try:
             legal_actions = list(adapter.legal(state))
         except Exception as exc:
-            return fail("exception", "legal", f"legal() threw at step {step}: {exc}", step, init_canon, last_canon)
+            return fail(
+                "exception",
+                "legal",
+                f"legal() threw at step {step}: {exc}",
+                step,
+                init_canon,
+                last_canon,
+            )
 
         if len(legal_actions) == 0:
-            return fail("empty_legal_non_terminal", "legal", f"legal() returned empty list at step {step} while actor={active}.", step, init_canon, last_canon)
+            return fail(
+                "empty_legal_non_terminal",
+                "legal",
+                f"legal() returned empty array at step {step} while actor={active} (non-terminal).",
+                step,
+                init_canon,
+                last_canon,
+            )
 
         try:
             legal_keys = resolve_action_keys(adapter, state, legal_actions)
@@ -281,6 +361,20 @@ def run_canonical_episode(adapter: Any, req: dict[str, Any]) -> dict[str, Any]:
 
         if policy_mode == "exact_decisions":
             dec = req_decisions[step]
+            if (
+                not isinstance(dec, dict)
+                or not is_valid_seat(dec.get("actor"), players)
+                or not isinstance(dec.get("key"), str)
+                or len(dec["key"]) == 0
+            ):
+                return fail(
+                    "exception",
+                    "exact_decision",
+                    f"Malformed ExactTrace decision at step {step}.",
+                    step,
+                    init_canon,
+                    last_canon,
+                )
             if dec["actor"] != active:
                 return {
                     "request_id": req_id,
@@ -349,7 +443,17 @@ def run_canonical_episode(adapter: Any, req: dict[str, Any]) -> dict[str, Any]:
             if ev_level == "canonical_debug":
                 ev["sorted_legal_keys"] = sorted(legal_keys)
             if detect_cycles:
-                ev["cycle_key"] = get_cycle_key(adapter, state)
+                try:
+                    ev["cycle_key"] = get_cycle_key(adapter, state)
+                except Exception as exc:
+                    return fail(
+                        "exception",
+                        "cycleKey",
+                        f"cycleKey() threw at step {step}: {exc}",
+                        step,
+                        init_canon,
+                        last_canon,
+                    )
             transcript.append(ev)
 
         if need_decisions:
@@ -360,7 +464,14 @@ def run_canonical_episode(adapter: Any, req: dict[str, Any]) -> dict[str, Any]:
             if nxt is not None:
                 state = nxt
         except Exception as exc:
-            return fail("exception", "step", f"step() threw at step {step}: {exc}", step + 1, init_canon, last_canon)
+            return fail(
+                "exception",
+                "step",
+                f"step() threw at step {step}: {exc}",
+                step + 1,
+                init_canon,
+                last_canon,
+            )
 
         steps_executed = step + 1
         try:
@@ -378,31 +489,66 @@ def run_canonical_episode(adapter: Any, req: dict[str, Any]) -> dict[str, Any]:
                 else:
                     seen_cycles[ck] = steps_executed
         except Exception as exc:
-            return fail("exception", "post_step_state", f"Post-step state error: {exc}", steps_executed, init_canon, last_canon)
+            return fail(
+                "exception",
+                "post_step_state",
+                f"Post-step state error: {exc}",
+                steps_executed,
+                init_canon,
+                last_canon,
+            )
 
-    # Post-loop check
+    # Post-loop check (P1-8 & P1-9: ALWAYS validates non-bool actor, legal(), AND actionKey uniqueness!)
     try:
         final_actor = adapter.actor(state)
     except Exception as exc:
-        return fail("exception", "actor", f"actor() threw at step {steps_executed}: {exc}", steps_executed, init_canon, last_canon)
+        return fail(
+            "exception",
+            "actor",
+            f"actor() threw at step {steps_executed}: {exc}",
+            steps_executed,
+            init_canon,
+            last_canon,
+        )
 
     if final_actor is None:
         return finalize_terminal(steps_executed)
 
+    if not is_valid_seat(final_actor, players):
+        return fail(
+            "invalid_actor",
+            "actor",
+            f"actor() returned invalid seat {final_actor!r} at step {steps_executed} (expected 0..{players - 1} or None).",
+            steps_executed,
+            init_canon,
+            last_canon,
+        )
+
     try:
         final_legal = list(adapter.legal(state))
         if len(final_legal) == 0:
-            return fail("empty_legal_non_terminal", "legal", f"legal() empty at step {steps_executed} while actor={final_actor}.", steps_executed, init_canon, last_canon)
+            return fail(
+                "empty_legal_non_terminal",
+                "legal",
+                f"legal() returned empty array at step {steps_executed} while actor={final_actor} (non-terminal).",
+                steps_executed,
+                init_canon,
+                last_canon,
+            )
+        final_keys = resolve_action_keys(adapter, state, final_legal)
         if need_transcript:
-            final_keys = resolve_action_keys(adapter, state, final_legal)
-            ev_end: dict[str, Any] = {"step": steps_executed, "actor": final_actor, "canonical_state": last_canon}
+            ev_end: dict[str, Any] = {
+                "step": steps_executed,
+                "actor": final_actor,
+                "canonical_state": last_canon,
+            }
             if ev_level == "canonical_debug":
                 ev_end["sorted_legal_keys"] = sorted(final_keys)
             transcript.append(ev_end)
     except DuplicateActionKeyError as exc:
-        return fail("duplicate_action_key", "legal", str(exc), steps_executed, init_canon, last_canon)
+        return fail("duplicate_action_key", "actionKey", str(exc), steps_executed, init_canon, last_canon)
     except Exception as exc:
-        return fail("exception", "legal", str(exc), steps_executed, init_canon, last_canon)
+        return fail("exception", "actionKey", str(exc), steps_executed, init_canon, last_canon)
 
     if steps_executed >= max_steps:
         return {
@@ -508,9 +654,15 @@ def main() -> None:
         while True:
             nl = recv_buf.find(b"\n")
             if nl >= 0:
+                if nl > MAX_LINE_BYTES:
+                    send({"type": "error", "message": f"Inbound line exceeded {MAX_LINE_BYTES} bytes."})
+                    raise RuntimeError("Inbound NDJSON line exceeded MAX_LINE_BYTES")
                 raw = bytes(recv_buf[:nl])
                 del recv_buf[: nl + 1]
                 return raw.decode("utf-8").strip()
+            if len(recv_buf) > MAX_LINE_BYTES:
+                send({"type": "error", "message": f"Inbound line exceeded {MAX_LINE_BYTES} bytes."})
+                raise RuntimeError("Inbound NDJSON line exceeded MAX_LINE_BYTES")
             if not blocking:
                 rlist, _, _ = select.select([sock], [], [], 0.0)
                 if not rlist:
@@ -542,66 +694,70 @@ def main() -> None:
     def poll_control() -> None:
         while True:
             line = read_line(blocking=False)
-            if line is None:
-                break
-            if line == "":
+            if line is None or line == "":
                 break
             m = json.loads(line)
-            if m.get("type") == "cancel" and isinstance(m.get("batch_id"), str):
+            if isinstance(m, dict) and m.get("type") == "cancel" and isinstance(m.get("batch_id"), str):
                 cancelled_batches.add(m["batch_id"])
-            else:
+            elif isinstance(m, dict):
                 pending_msgs.append(m)
 
-    while True:
-        if pending_msgs:
-            msg = pending_msgs.pop(0)
-        else:
-            line = read_line(blocking=True)
-            if not line:
-                break
-            msg = json.loads(line)
-
-        mtype = msg.get("type")
-        if mtype == "shutdown":
-            break
-        elif mtype == "cancel":
-            bid = msg.get("batch_id")
-            if isinstance(bid, str):
-                cancelled_batches.add(bid)
-        elif mtype == "rng_test":
-            vectors = []
-            for s in msg.get("seeds", []):
-                rng = SeededRng(int(s))
-                w0 = rng.next_word()
-                n1_ok = rng.int(1) == 0
-                w1 = rng.next_word()
-                w2 = rng.next_word()
-                w3 = rng.next_word()
-                vectors.append({
-                    "seed": int(s),
-                    "words": [w0, w1, w2, w3],
-                    "n1_no_draw_ok": n1_ok,
-                })
-            send({"type": "rng_test_result", "vectors": vectors})
-        elif mtype == "run_batch":
-            batch_id = msg["batch_id"]
-            reqs = msg["requests"]
-            was_cancelled = False
-            for r in reqs:
-                poll_control()
-                if batch_id in cancelled_batches:
-                    was_cancelled = True
+    try:
+        while True:
+            if pending_msgs:
+                msg = pending_msgs.pop(0)
+            else:
+                line = read_line(blocking=True)
+                if not line:
                     break
-                res = run_canonical_episode(adapter, r)
-                send({
-                    "type": "episode_result",
-                    "batch_id": batch_id,
-                    "request_id": r["request_id"],
-                    "result": res,
-                })
-            send({"type": "batch_done", "batch_id": batch_id, "cancelled": was_cancelled})
+                msg = json.loads(line)
 
-    sock.close()
+            if not isinstance(msg, dict):
+                send({"type": "error", "message": "Inbound message must be a JSON object."})
+                break
+
+            mtype = msg.get("type")
+            if mtype == "shutdown":
+                break
+            elif mtype == "cancel":
+                bid = msg.get("batch_id")
+                if isinstance(bid, str):
+                    cancelled_batches.add(bid)
+            elif mtype == "rng_test":
+                vectors = []
+                for s in msg.get("seeds", []):
+                    rng = SeededRng(int(s))
+                    w0 = rng.next_word()
+                    n1_ok = rng.int(1) == 0
+                    w1 = rng.next_word()
+                    w2 = rng.next_word()
+                    w3 = rng.next_word()
+                    vectors.append({
+                        "seed": int(s),
+                        "words": [w0, w1, w2, w3],
+                        "n1_no_draw_ok": n1_ok,
+                    })
+                send({"type": "rng_test_result", "vectors": vectors})
+            elif mtype == "run_batch":
+                batch_id = msg["batch_id"]
+                reqs = msg["requests"]
+                was_cancelled = False
+                for r in reqs:
+                    poll_control()
+                    if batch_id in cancelled_batches:
+                        was_cancelled = True
+                        break
+                    res = run_canonical_episode(adapter, r)
+                    send({
+                        "type": "episode_result",
+                        "batch_id": batch_id,
+                        "request_id": r["request_id"],
+                        "result": res,
+                    })
+                cancelled_batches.discard(batch_id)
+                send({"type": "batch_done", "batch_id": batch_id, "cancelled": was_cancelled})
+    finally:
+        sock.close()
 
 
 if __name__ == "__main__":

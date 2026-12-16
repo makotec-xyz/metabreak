@@ -49,8 +49,10 @@ export function diffReports(base: CheckReport, head: CheckReport): ReportDiff {
 
   const baseScore = base.hunt?.max_score?.score ?? null;
   const headScore = head.hunt?.max_score?.score ?? null;
-  const max_score_delta =
+  const rawScoreDelta =
     baseScore !== null && headScore !== null ? headScore - baseScore : null;
+  const max_score_delta =
+    rawScoreDelta !== null && Number.isFinite(rawScoreDelta) ? rawScoreDelta : null;
 
   const baseCycle = Boolean(base.hunt?.cycle);
   const headCycle = Boolean(head.hunt?.cycle);

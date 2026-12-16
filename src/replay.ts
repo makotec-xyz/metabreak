@@ -1,6 +1,6 @@
 import type { Outcome, PortableAdapter, TraceArtifact } from "./adapter.js";
 import { type EpisodeExecutor, LocalEpisodeExecutor } from "./executor.js";
-import type { StepEvidence } from "./protocol.js";
+import { type EpisodeExecutionResult, ProtocolError, type StepEvidence } from "./protocol.js";
 
 export interface ReplayResult {
   reproduced: boolean;
@@ -12,16 +12,75 @@ export interface ReplayResult {
   transcript: StepEvidence[];
 }
 
+async function runSingleReplay(
+  executor: EpisodeExecutor,
+  trace: TraceArtifact,
+  maxSteps: number,
+  tag: string
+): Promise<EpisodeExecutionResult> {
+  const results: EpisodeExecutionResult[] = [];
+  for await (const r of executor.execute([
+    {
+      request_id: tag,
+      seed: trace.seed,
+      max_steps: maxSteps,
+      policy_mode: "exact_decisions",
+      evidence_level: "transcript",
+      decisions: trace.decisions,
+      detect_cycles: trace.kind === "cycle",
+    },
+  ])) {
+    results.push(r);
+  }
+  if (results.length !== 1) {
+    throw new ProtocolError(`Replay expected 1 result, got ${results.length}.`);
+  }
+  return results[0];
+}
+
+function runsDiffer(a: EpisodeExecutionResult, b: EpisodeExecutionResult): boolean {
+  if (a.status !== b.status || a.steps !== b.steps) return true;
+  if (a.initial_canonical_state !== b.initial_canonical_state) return true;
+  if (a.final_canonical_state !== b.final_canonical_state) return true;
+  if (JSON.stringify(a.winners) !== JSON.stringify(b.winners)) return true;
+  if (JSON.stringify(a.outcome?.scores ?? null) !== JSON.stringify(b.outcome?.scores ?? null)) return true;
+  if (JSON.stringify(a.failure ?? null) !== JSON.stringify(b.failure ?? null)) return true;
+  const ta = a.transcript ?? [];
+  const tb = b.transcript ?? [];
+  if (ta.length !== tb.length) return true;
+  for (let i = 0; i < ta.length; i++) {
+    if (ta[i].canonical_state !== tb[i].canonical_state || ta[i].actor !== tb[i].actor) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Replays an ExactTrace v2 (`decisions: { actor, key }[]`) through the canonical
- * episode state machine (local or remote worker). Fails closed on illegal, missing,
- * or ambiguous keys, and verifies exact reproduction of the recorded trace kind.
+ * Strictly replays an ExactTrace v2 (`schema_version === "trace.v2"`,
+ * `decisions: { actor, key }[]`) through the canonical episode state machine.
+ * Fails closed on stale schema, trailing unconsumed decisions, illegal/ambiguous keys,
+ * and supports repeated-run verification for `non_deterministic` traces.
  */
 export async function replayTrace(
   target: EpisodeExecutor | PortableAdapter,
   trace: TraceArtifact,
   maxStepsOverride?: number
 ): Promise<ReplayResult> {
+  if (!trace || trace.schema_version !== "trace.v2" || !Array.isArray(trace.decisions)) {
+    return {
+      reproduced: false,
+      reason: `Invalid or unsupported trace schema_version="${String(
+        (trace as { schema_version?: unknown })?.schema_version
+      )}" (expected "trace.v2" with decisions[]).`,
+      stepsExecuted: 0,
+      initialCanonicalState: "",
+      finalCanonicalState: "",
+      outcome: null,
+      transcript: [],
+    };
+  }
+
   const owned = !("execute" in target && typeof target.execute === "function");
   const executor: EpisodeExecutor = owned
     ? new LocalEpisodeExecutor(target as PortableAdapter)
@@ -30,35 +89,12 @@ export async function replayTrace(
   const maxSteps =
     maxStepsOverride ??
     trace.max_steps ??
-    (trace.kind === "stall_limit" ? Math.max(1, trace.steps) : Math.max(500, trace.decisions.length + 1));
+    (trace.kind === "stall_limit"
+      ? Math.max(1, trace.steps)
+      : Math.max(500, trace.decisions.length + 1));
 
   try {
-    let res = null;
-    for await (const r of executor.execute([
-      {
-        request_id: `replay-${trace.kind}-s${trace.seed}`,
-        seed: trace.seed,
-        max_steps: maxSteps,
-        policy_mode: "exact_decisions",
-        evidence_level: "transcript",
-        decisions: trace.decisions,
-        detect_cycles: trace.kind === "cycle",
-      },
-    ])) {
-      res = r;
-    }
-
-    if (!res) {
-      return {
-        reproduced: false,
-        reason: "Executor returned no result for replay.",
-        stepsExecuted: 0,
-        initialCanonicalState: "",
-        finalCanonicalState: "",
-        outcome: null,
-        transcript: [],
-      };
-    }
+    const res = await runSingleReplay(executor, trace, maxSteps, `replay-${trace.kind}-s${trace.seed}`);
 
     const base = {
       stepsExecuted: res.steps,
@@ -68,7 +104,24 @@ export async function replayTrace(
       transcript: res.transcript ?? [],
     };
 
-    // Exact decision mismatch (illegal key or wrong actor) ALWAYS fails reproduction
+    // P1-11: non_deterministic requires running twice and proving divergence!
+    if (trace.kind === "non_deterministic") {
+      const res2 = await runSingleReplay(
+        executor,
+        trace,
+        maxSteps,
+        `replay-nondet2-s${trace.seed}`
+      );
+      const diverged = runsDiffer(res, res2);
+      return {
+        ...base,
+        reproduced: diverged,
+        reason: diverged
+          ? "Non-determinism reproduced: two identical replays diverged."
+          : "Two identical replays matched; non-determinism did not reproduce.",
+      };
+    }
+
     if (
       res.status === "incomplete" &&
       res.failure &&
@@ -85,15 +138,19 @@ export async function replayTrace(
     if (trace.kind === "cycle") {
       if (res.cycle) {
         const keyOk = !trace.cycle_key || res.cycle.cycle_key === trace.cycle_key;
-        const stepOk =
+        const startOk =
+          trace.cycle_start_step === undefined ||
+          res.cycle.start_step === trace.cycle_start_step;
+        const endOk =
           trace.cycle_end_step === undefined || res.cycle.end_step === trace.cycle_end_step;
+        const consumedOk = res.steps === trace.decisions.length;
+        const ok = keyOk && startOk && endOk && consumedOk;
         return {
           ...base,
-          reproduced: keyOk && stepOk,
-          reason:
-            keyOk && stepOk
-              ? `Cycle reproduced: cycleKey ${res.cycle.cycle_key} repeated at step ${res.cycle.start_step} -> ${res.cycle.end_step}.`
-              : `Cycle differed (got key=${res.cycle.cycle_key} end=${res.cycle.end_step}, expected key=${trace.cycle_key} end=${trace.cycle_end_step}).`,
+          reproduced: ok,
+          reason: ok
+            ? `Cycle reproduced: cycleKey ${res.cycle.cycle_key} repeated at step ${res.cycle.start_step} -> ${res.cycle.end_step}.`
+            : `Cycle mismatch (got key=${res.cycle.cycle_key} ${res.cycle.start_step}->${res.cycle.end_step}, steps=${res.steps}/${trace.decisions.length}).`,
         };
       }
       return {
@@ -105,8 +162,8 @@ export async function replayTrace(
 
     if (trace.kind === "fastest_win") {
       if (res.status === "terminal" && res.outcome) {
-        const won = res.winners.includes(0);
-        const stepOk = res.steps === trace.steps;
+        const won = res.winners.length === 1 && res.winners[0] === 0;
+        const stepOk = res.steps === trace.steps && res.steps === trace.decisions.length;
         const scoreOk =
           trace.score === undefined ||
           trace.score === null ||
@@ -117,7 +174,7 @@ export async function replayTrace(
           reproduced: ok,
           reason: ok
             ? `Fastest win reproduced in ${res.steps} steps (score=${res.outcome.scores[0]}).`
-            : `Fastest win mismatch (won=${won}, steps=${res.steps}/${trace.steps}, score=${res.outcome.scores[0]}/${trace.score}).`,
+            : `Fastest win mismatch (won=${won}, steps=${res.steps}/${trace.steps}, decisions=${trace.decisions.length}, score=${res.outcome.scores[0]}/${trace.score}).`,
         };
       }
       return {
@@ -129,16 +186,18 @@ export async function replayTrace(
 
     if (trace.kind === "max_score") {
       if (res.status === "terminal" && res.outcome) {
-        const ok =
+        const stepOk = res.steps === trace.steps && res.steps === trace.decisions.length;
+        const scoreOk =
           trace.score === undefined ||
           trace.score === null ||
           res.outcome.scores[0] === trace.score;
+        const ok = stepOk && scoreOk;
         return {
           ...base,
           reproduced: ok,
           reason: ok
             ? `Max score reproduced: ${res.outcome.scores[0]} in ${res.steps} steps.`
-            : `Score mismatch: got ${res.outcome.scores[0]}, expected ${trace.score}.`,
+            : `Max score mismatch (score=${res.outcome.scores[0]}/${trace.score}, steps=${res.steps}/${trace.steps}, decisions=${trace.decisions.length}).`,
         };
       }
       return {
@@ -163,7 +222,6 @@ export async function replayTrace(
       };
     }
 
-    // Invariant / exception failure kinds
     if (res.status === "failure" && res.failure) {
       const kindOk = res.failure.kind === trace.kind;
       const sigOk =

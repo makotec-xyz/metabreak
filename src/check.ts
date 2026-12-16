@@ -7,7 +7,7 @@ import type {
   SeatTelemetry,
 } from "./adapter.js";
 import { type EpisodeExecutor, LocalEpisodeExecutor } from "./executor.js";
-import type { EpisodeExecutionResult, EpisodeRequest } from "./protocol.js";
+import { type EpisodeExecutionResult, type EpisodeRequest, ProtocolError } from "./protocol.js";
 import { mixSeed } from "./rng.js";
 import { mean, percentile, round2, round4, wilson95 } from "./stats.js";
 
@@ -32,35 +32,48 @@ function asExecutor(target: EpisodeExecutor | PortableAdapter): {
   return { executor: new LocalEpisodeExecutor(target as PortableAdapter), owned: true };
 }
 
+/** P0-2 fix: drain the entire single-request iterator so batch_done is verified! */
 async function runOne(
   executor: EpisodeExecutor,
   req: EpisodeRequest
 ): Promise<EpisodeExecutionResult> {
+  const results: EpisodeExecutionResult[] = [];
   for await (const res of executor.execute([req])) {
-    return res;
+    results.push(res);
   }
-  throw new Error(`Executor returned no result for request ${req.request_id}.`);
+  if (results.length !== 1) {
+    throw new ProtocolError(
+      `Expected exactly 1 result for "${req.request_id}", got ${results.length}.`
+    );
+  }
+  return results[0];
 }
 
-function outcomesEqual(
-  a: EpisodeExecutionResult["outcome"],
-  b: EpisodeExecutionResult["outcome"]
-): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  if (a.scores.length !== b.scores.length) return false;
-  for (let i = 0; i < a.scores.length; i++) {
-    if (a.scores[i] !== b.scores[i]) return false;
-  }
-  const wa = a.winners ?? [];
-  const wb = b.winners ?? [];
-  if (wa.length !== wb.length) return false;
-  for (let i = 0; i < wa.length; i++) {
-    if (wa[i] !== wb[i]) return false;
+function arraysEqualNum(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
   }
   return true;
 }
 
+function decisionsEqual(
+  a: readonly ExactDecision[] | undefined,
+  b: readonly ExactDecision[] | undefined
+): boolean {
+  const da = a ?? [];
+  const db = b ?? [];
+  if (da.length !== db.length) return false;
+  for (let i = 0; i < da.length; i++) {
+    if (da[i].actor !== db[i].actor || da[i].key !== db[i].key) return false;
+  }
+  return true;
+}
+
+/**
+ * P1-7 fix: compares status, steps, failure identity (kind + signature), decisions,
+ * step-by-step canonical state, derived winners, and terminal scores.
+ */
 function transcriptsMatchCanonical(
   a: EpisodeExecutionResult,
   b: EpisodeExecutionResult
@@ -72,22 +85,52 @@ function transcriptsMatchCanonical(
       reason: `status diverged (${a.status} vs ${b.status})`,
     };
   }
+  if (a.steps !== b.steps) {
+    return {
+      ok: false,
+      mismatchStep: Math.min(a.steps, b.steps),
+      reason: `steps diverged (${a.steps} vs ${b.steps})`,
+    };
+  }
+  if (a.status === "failure" && b.status === "failure") {
+    if (
+      a.failure?.kind !== b.failure?.kind ||
+      a.failure?.signature !== b.failure?.signature
+    ) {
+      return {
+        ok: false,
+        mismatchStep: Math.min(a.failure?.step ?? 0, b.failure?.step ?? 0),
+        reason: `failure identity diverged (${a.failure?.kind}:${a.failure?.signature} vs ${b.failure?.kind}:${b.failure?.signature})`,
+      };
+    }
+  }
   if (a.initial_canonical_state !== b.initial_canonical_state) {
     return {
       ok: false,
       mismatchStep: 0,
-      reason: `initial canonical state diverged (${a.initial_canonical_state} vs ${b.initial_canonical_state})`,
+      reason: `initial canonical state diverged`,
+    };
+  }
+  if (!decisionsEqual(a.decisions, b.decisions)) {
+    return {
+      ok: false,
+      mismatchStep: Math.min(a.decisions?.length ?? 0, b.decisions?.length ?? 0),
+      reason: `decisions sequence diverged`,
     };
   }
   const ta = a.transcript ?? [];
   const tb = b.transcript ?? [];
   const len = Math.min(ta.length, tb.length);
   for (let i = 0; i < len; i++) {
-    if (ta[i].canonical_state !== tb[i].canonical_state || ta[i].actor !== tb[i].actor) {
+    if (
+      ta[i].canonical_state !== tb[i].canonical_state ||
+      ta[i].actor !== tb[i].actor ||
+      ta[i].chosen_key !== tb[i].chosen_key
+    ) {
       return {
         ok: false,
         mismatchStep: ta[i].step,
-        reason: `canonical state diverged at step ${ta[i].step}`,
+        reason: `canonical transcript diverged at step ${ta[i].step}`,
       };
     }
   }
@@ -105,22 +148,27 @@ function transcriptsMatchCanonical(
       reason: `final canonical state diverged`,
     };
   }
-  if (!outcomesEqual(a.outcome, b.outcome)) {
+  if (!arraysEqualNum(a.winners, b.winners)) {
     return {
       ok: false,
       mismatchStep: a.steps,
-      reason: `terminal outcome diverged (${JSON.stringify(a.outcome)} vs ${JSON.stringify(
-        b.outcome
+      reason: `derived winners diverged (${JSON.stringify(a.winners)} vs ${JSON.stringify(
+        b.winners
       )})`,
+    };
+  }
+  const sa = a.outcome?.scores ?? null;
+  const sb = b.outcome?.scores ?? null;
+  if ((sa === null) !== (sb === null) || (sa && sb && !arraysEqualNum(sa, sb))) {
+    return {
+      ok: false,
+      mismatchStep: a.steps,
+      reason: `terminal scores diverged (${JSON.stringify(sa)} vs ${JSON.stringify(sb)})`,
     };
   }
   return { ok: true, mismatchStep: -1, reason: "" };
 }
 
-/**
- * Shrinks a failing ExactDecision trace using K=1 requests on a warm persistent executor.
- * Enforces STABLE FAILURE SIGNATURE so an unrelated exception can never replace the original bug.
- */
 async function shrinkFailureTrace(
   executor: EpisodeExecutor,
   seed: number,
@@ -189,7 +237,6 @@ export async function runCheck(
   const seedStart = options.seedStart ?? 1;
   const determinismChecks = options.determinismChecks ?? 10;
   const maxStoredFailures = options.maxStoredFailures ?? 10;
-  // Adaptive batch size for check: 32..256 (clamped to remaining games)
   const batchSize = Math.max(1, Math.min(256, options.batchSize ?? 64));
 
   const t0 = performance.now();
@@ -214,17 +261,26 @@ export async function runCheck(
 
   try {
     let cursor = 0;
+    let detRequested = 0;
+
     while (cursor < maxGames) {
       if (cursor > 0 && performance.now() >= deadline) break;
       const curBatchSize = Math.min(batchSize, maxGames - cursor);
       const requests: EpisodeRequest[] = [];
+      // P1-6 fix: key determinism eligibility by request_id, independent of arrival order!
+      const detEligibleIds = new Set<string>();
 
       for (let j = 0; j < curBatchSize; j++) {
         const idx = cursor + j;
         const seed = seedStart + idx;
-        const wantDet = detChecked + j < determinismChecks;
+        const reqId = `chk-${idx}`;
+        const wantDet = detRequested < determinismChecks;
+        if (wantDet) {
+          detRequested++;
+          detEligibleIds.add(reqId);
+        }
         requests.push({
-          request_id: `chk-${idx}`,
+          request_id: reqId,
           seed,
           max_steps: maxSteps,
           policy_mode: "random",
@@ -243,12 +299,11 @@ export async function runCheck(
         totalSteps += ep.steps;
         stepCounts.push(ep.steps);
 
-        // Run determinism check on first N games that completed at least reset (including stalls!)
-        const canDetCheck =
-          detChecked < determinismChecks &&
+        const isDetEligible =
+          detEligibleIds.has(ep.request_id) &&
           !(ep.status === "failure" && ep.failure?.step === 0 && ep.failure.kind === "exception");
 
-        if (canDetCheck && ep.decisions) {
+        if (isDetEligible && ep.decisions) {
           detChecked++;
           const replayRes = await runOne(executor, {
             request_id: `det-${ep.seed}`,

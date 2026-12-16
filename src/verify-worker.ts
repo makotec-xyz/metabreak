@@ -28,10 +28,20 @@ export async function verifyWorker(
   mode: VerifyWorkerMode,
   referenceFixture?: PortableAdapter
 ): Promise<VerifyWorkerReport> {
+  // P1-12 fix: reject unknown mode instead of returning passed=true with 0 checks!
+  if (mode !== "protocol" && mode !== "fixture" && mode !== "both") {
+    throw new Error(`Invalid verify-worker mode "${String(mode)}" (expected "protocol" | "fixture" | "both").`);
+  }
+
   const protocol_checks: VerifyCheckItem[] = [];
   const fixture_checks: VerifyCheckItem[] = [];
 
   const worker = await RemoteWorkerExecutor.connect({ command });
+  let closeRes: { exitCode: number | null; signal: NodeJS.Signals | null } = {
+    exitCode: null,
+    signal: null,
+  };
+
   try {
     const caps = worker.capabilities();
 
@@ -68,8 +78,9 @@ export async function verifyWorker(
         detail: `received ${seenIds.size}/4 correlated episode results`,
       });
 
-      // 3. Single-episode K=1 execution (shrinking / replay granularity)
+      // 3. Single-episode K=1 execution with real transcript payload verification (P1-12 fix)
       let k1Count = 0;
+      let k1HasTranscript = false;
       for await (const res of worker.execute([
         {
           request_id: "vw-k1-single",
@@ -80,17 +91,24 @@ export async function verifyWorker(
           rng_seed: mixSeed(7, 0x9e3779b9),
         },
       ])) {
-        if (res.request_id === "vw-k1-single") k1Count++;
+        if (res.request_id === "vw-k1-single") {
+          k1Count++;
+          k1HasTranscript =
+            Array.isArray(res.transcript) &&
+            res.transcript.length > 0 &&
+            typeof res.initial_canonical_state === "string" &&
+            typeof res.final_canonical_state === "string";
+        }
       }
       protocol_checks.push({
         name: "single_episode_k1",
-        passed: k1Count === 1,
-        detail: `K=1 transcript returned count=${k1Count}`,
+        passed: k1Count === 1 && k1HasTranscript,
+        detail: `K=1 count=${k1Count}, transcript_present=${k1HasTranscript}`,
       });
 
-      // 4. Cancellation support
+      // 4. Real cancellation acknowledgment (P1-12 fix: fail if worker ignores cancel!)
       const ac = new AbortController();
-      const cancelReqs = Array.from({ length: 16 }, (_, i) => ({
+      const cancelReqs = Array.from({ length: 64 }, (_, i) => ({
         request_id: `vw-cancel-${i}`,
         seed: 100 + i,
         max_steps: 60,
@@ -98,7 +116,7 @@ export async function verifyWorker(
         evidence_level: "summary" as const,
         rng_seed: mixSeed(100 + i, 0x9e3779b9),
       }));
-      let cancelHandled = true;
+      let cancelNoError = true;
       let cancelCount = 0;
       try {
         for await (const _res of worker.execute(cancelReqs, ac.signal)) {
@@ -106,12 +124,14 @@ export async function verifyWorker(
           if (cancelCount === 1) ac.abort();
         }
       } catch {
-        cancelHandled = false;
+        cancelNoError = false;
       }
+      const ackCancelled = worker.lastBatchWasCancelled();
+      const cancelPassed = cancelNoError && ackCancelled && cancelCount < cancelReqs.length;
       protocol_checks.push({
         name: "batch_cancellation",
-        passed: cancelHandled,
-        detail: `cancelled cleanly after ${cancelCount}/16 episodes`,
+        passed: cancelPassed,
+        detail: `cancelled_ack=${ackCancelled}, completed=${cancelCount}/${cancelReqs.length}`,
       });
     }
 
@@ -165,20 +185,21 @@ export async function verifyWorker(
       }
     }
   } finally {
-    await worker.close();
+    closeRes = await worker.close();
   }
 
-  // Graceful shutdown verified by reaching here without error
+  // P1-12 fix: assert clean exitCode === 0 on graceful shutdown!
   if (mode === "protocol" || mode === "both") {
+    const cleanExit = closeRes.exitCode === 0 && closeRes.signal === null;
     protocol_checks.push({
       name: "graceful_shutdown",
-      passed: true,
-      detail: "worker acknowledged shutdown and exited cleanly",
+      passed: cleanExit,
+      detail: `exitCode=${String(closeRes.exitCode)}, signal=${String(closeRes.signal)}`,
     });
   }
 
-  const allPassed =
-    protocol_checks.every((c) => c.passed) && fixture_checks.every((c) => c.passed);
+  const allChecks = [...protocol_checks, ...fixture_checks];
+  const allPassed = allChecks.length > 0 && allChecks.every((c) => c.passed);
 
   return {
     command,

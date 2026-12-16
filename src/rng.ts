@@ -20,10 +20,14 @@ export const GOLDEN_MULBERRY32_VECTORS: ReadonlyArray<{
   { seed: 4294967295, words: [3850105811, 813802916, 3073704848, 4054706436] },
 ];
 
-/** Exact 32-bit unsigned seed mixing using Math.imul (never float multiply). */
+/**
+ * Exact 32-bit unsigned seed mixing using independent multiplicative avalanche rounds
+ * (never self-cancels when seed === salt, and never uses float multiply).
+ */
 export function mixSeed(seed: number, salt: number): number {
-  const mixed = ((seed >>> 0) ^ (salt >>> 0)) >>> 0;
-  return Math.imul(mixed, 2654435761) >>> 0;
+  let h = Math.imul(((seed >>> 0) ^ 0x9e3779b9) >>> 0, 0x85ebca6b) >>> 0;
+  h = Math.imul(((h ^ (salt >>> 0)) >>> 0), 0xc2b2ae35) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
 }
 
 export class SeededRng {

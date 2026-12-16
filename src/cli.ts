@@ -371,8 +371,10 @@ async function main(): Promise<void> {
       );
     }
     const modeRaw = typeof flags.mode === "string" ? flags.mode : "protocol";
-    const mode: VerifyWorkerMode =
-      modeRaw === "fixture" || modeRaw === "both" ? modeRaw : "protocol";
+    if (modeRaw !== "protocol" && modeRaw !== "fixture" && modeRaw !== "both") {
+      throw new Error(`Invalid --mode "${modeRaw}" (expected "protocol" | "fixture" | "both").`);
+    }
+    const mode: VerifyWorkerMode = modeRaw;
 
     let refFixture;
     if (typeof flags.fixture === "string") {

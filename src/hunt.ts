@@ -14,7 +14,6 @@ export interface HuntOptions {
   maxSeconds?: number;
   maxSteps?: number;
   seedStart?: number;
-  /** Generation batch size (adaptive 4..16; default 16). */
   generationSize?: number;
   maxEpisodes?: number;
   multiplayerMode?: "vs_random" | "cooperative_bound";
@@ -52,9 +51,8 @@ function mutateGenome(base: readonly number[], rng: SeededRng): number[] {
 
 /**
  * Generational deterministic hunt:
- *   freeze elite pool -> generate G candidates with independent seeds ->
+ *   freeze elite pool -> generate G candidates with independent avalanche seeds ->
  *   evaluate batch via EpisodeExecutor -> sort by candidate slot -> update elites.
- * Physical batching never changes logical search order.
  */
 export async function runHunt(
   target: EpisodeExecutor | PortableAdapter,
@@ -70,7 +68,8 @@ export async function runHunt(
   const maxSteps = options.maxSteps ?? 120;
   const seedStart = options.seedStart ?? 1;
   const genSize = Math.max(4, Math.min(16, options.generationSize ?? 16));
-  const maxEpisodes = options.maxEpisodes ?? 12000;
+  const maxEpisodes = Math.max(1, options.maxEpisodes ?? 12000);
+  const minEpisodes = Math.min(48, maxEpisodes);
   const mode: HuntModeLabel =
     caps.players === 1 ? "solo" : options.multiplayerMode ?? "vs_random";
 
@@ -96,14 +95,15 @@ export async function runHunt(
   let nextFreshSeed = seedStart;
 
   try {
-    while (episodesEvaluated < 48 || performance.now() < deadline) {
+    while (episodesEvaluated < minEpisodes || performance.now() < deadline) {
       if (episodesEvaluated >= maxEpisodes) break;
 
+      const curGenSize = Math.min(genSize, maxEpisodes - episodesEvaluated);
       const frozenElites = [...elites];
       const requests: EpisodeRequest[] = [];
       const genIndex = generations;
 
-      for (let slot = 0; slot < genSize; slot++) {
+      for (let slot = 0; slot < curGenSize; slot++) {
         const slotRng = new SeededRng(mixSeed(seedStart, genIndex * 1009 + slot + 17));
         let seed: number;
         let genome: number[] = [];
@@ -117,13 +117,16 @@ export async function runHunt(
           genome = [];
         }
 
+        // P1-5 fix: independent avalanche salt guarantees distinct Gen-0 RNG seeds!
+        const epRngSeed = mixSeed(seed, mixSeed(genIndex + 1, slot * 7919 + 104729));
+
         requests.push({
           request_id: `g${genIndex}-s${String(slot).padStart(2, "0")}`,
           seed,
           max_steps: maxSteps,
           policy_mode: "genome",
           evidence_level: "witness",
-          rng_seed: mixSeed(seed, genIndex * 313 + slot + 1),
+          rng_seed: epRngSeed,
           opp_rng_seed: mixSeed(seed, 0x517cc1b7),
           hunt_mode: mode,
           genome,
@@ -136,7 +139,6 @@ export async function runHunt(
       for await (const res of executor.execute(requests)) {
         results.push(res);
       }
-      // Deterministic sort by request_id so physical arrival order never affects search
       results.sort((a, b) => a.request_id.localeCompare(b.request_id));
 
       generations++;
@@ -158,7 +160,8 @@ export async function runHunt(
         const genome = res.controlled_genome ?? [];
 
         if (res.status === "terminal" && res.outcome) {
-          const won = res.winners.includes(0);
+          // Strict unambiguous win for seat 0 (tied [0,1] does not count as fastest_win!)
+          const won = res.winners.length === 1 && res.winners[0] === 0;
           const score = Number.isFinite(res.outcome.scores[0]) ? res.outcome.scores[0] : null;
           const cand: EliteCandidate = {
             seed: res.seed,

@@ -1,5 +1,22 @@
 /**
- * Fail-closed recursively key-sorted canonical JSON serialization over a
+ * Compares two strings strictly by Unicode code point order (matching Python's
+ * `sorted(keys)` even for astral characters like U+1F600 vs U+E000, unlike JS UTF-16 `<`).
+ */
+export function compareCodePoints(a: string, b: string): number {
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length && ib < b.length) {
+    const ca = a.codePointAt(ia)!;
+    const cb = b.codePointAt(ib)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    ia += ca > 0xffff ? 2 : 1;
+    ib += cb > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+/**
+ * Fail-closed recursively code-point-sorted canonical JSON serialization over a
  * restricted JSON value domain (null, boolean, finite number, string, Array,
  * plain Object). Rejects undefined, NaN, Infinity, -Infinity, functions,
  * symbols, BigInt, and non-plain objects (Date/Map/Set/RegExp/class instances).
@@ -48,7 +65,7 @@ export function canonicalJson(value: unknown, seen?: Set<object>): string {
     }
 
     const rec = obj as Record<string, unknown>;
-    const keys = Object.keys(rec).sort();
+    const keys = Object.keys(rec).sort(compareCodePoints);
     const parts: string[] = [];
     for (const k of keys) {
       const v = rec[k];

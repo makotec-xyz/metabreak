@@ -9,6 +9,7 @@ import {
   type CoreAdapter,
   GOLDEN_MULBERRY32_VECTORS,
   type PortableAdapter,
+  ProtocolError,
   RemoteWorkerExecutor,
   SeededRng,
   type TraceArtifact,
@@ -20,6 +21,7 @@ import {
   runCheck,
   runHunt,
   runParity,
+  validateEpisodeResult,
   verifyWorker,
   wilson95,
 } from "../dist/index.js";
@@ -35,8 +37,17 @@ test("Golden Mulberry32 vectors, int(1) no-draw rule, and Math.imul mixSeed", ()
     assert.equal(rng.nextWord(), vec.words[2]);
     assert.equal(rng.nextWord(), vec.words[3]);
   }
-  // Exact 32-bit Math.imul check at max uint32 (float multiply would lose low bits)
-  assert.equal(mixSeed(4294967295, 0), Math.imul(4294967295, 2654435761) >>> 0);
+  // Exact 32-bit avalanche mixSeed matches Python bit-for-bit and never self-cancels when seed === salt
+  assert.notEqual(mixSeed(1, 1), 0);
+  assert.notEqual(mixSeed(4294967295, 4294967295), 0);
+  const pyMix = Number(
+    execFileSync(
+      "python3",
+      ["-c", "import sys; sys.path.insert(0, 'workers/python'); from metabreak_worker import mix_seed; print(mix_seed(4294967295, 0))"],
+      { encoding: "utf8" }
+    ).trim()
+  );
+  assert.equal(mixSeed(4294967295, 0), pyMix);
 });
 
 test("Fail-closed canonicalJson and duplicate actionKey rejection", () => {
@@ -336,4 +347,113 @@ test("E2E CLI: init, check, hunt, replay, diff, verify-worker, parity", () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Astra Audit Regressions: P0-1, P0-3, P0-4, P1-3, P1-4, P1-5, P1-11, P1-12", async () => {
+  // P0-1: validateEpisodeResult rejects forged nested seed/status/missing evidence
+  const req = {
+    request_id: "r1",
+    seed: 5,
+    max_steps: 10,
+    policy_mode: "random" as const,
+    evidence_level: "transcript" as const,
+  };
+  const caps = {
+    name: "Test",
+    players: 2,
+    has_action_key: true,
+    has_canonical_state: true,
+    has_cycle_key: false,
+    has_action_catalog: false,
+    randomness: "deterministic" as const,
+    protocol_version: "1",
+  };
+  assert.throws(
+    () =>
+      validateEpisodeResult(
+        { request_id: "r1", seed: 999, status: "terminal", steps: 1, outcome: { scores: [1, 0] }, winners: [0] },
+        req,
+        caps
+      ),
+    ProtocolError
+  );
+
+  // P0-3: parity catches inferred winner vs explicit winners: []
+  const inferredWin: PortableAdapter<{ t: number }, string> = {
+    name: "InferredWin",
+    players: 1,
+    randomness: "deterministic",
+    reset: () => ({ t: 0 }),
+    actor: (s) => (s.t >= 1 ? null : 0),
+    legal: () => ["go"],
+    actionKey: (_s, a) => a,
+    step: (s) => { s.t += 1; },
+    outcome: (s) => (s.t >= 1 ? { scores: [10] } : null),
+    canonicalState: (s) => ({ t: s.t }),
+    fingerprint: (s) => String(s.t),
+  };
+  const explicitEmptyWin: PortableAdapter<{ t: number }, string> = {
+    ...inferredWin,
+    name: "ExplicitEmptyWin",
+    outcome: (s) => (s.t >= 1 ? { scores: [10], winners: [] } : null),
+  };
+  const parWin = await runParity(inferredWin, explicitEmptyWin, { maxGames: 3, maxSteps: 5 });
+  assert.equal(parWin.passed, false);
+  assert.equal(parWin.divergences[0]?.category, "outcome_mismatch");
+
+  // P0-4 & P1-3: reject maxDivergences: 0, tape_driven, and invalid randomness
+  await assert.rejects(() => runParity(nimSkew, nimSkew, { maxDivergences: 0 }), /maxDivergences/);
+  const tapeAdapter: PortableAdapter<any, any> = { ...nimSkew, randomness: "tape_driven" };
+  await assert.rejects(() => runParity(tapeAdapter, tapeAdapter), /tape_driven/);
+  const badRand: PortableAdapter<any, any> = { ...nimSkew, randomness: "stochastic" as any };
+  await assert.rejects(() => runParity(badRand, badRand), /supported randomness/);
+
+  // P1-4: Cross-language canonicalJson parity (TS vs Python) on tricky floats & astral Unicode keys
+  const tricky = { "\uE000": 1.0, "😀": 1e-6, big: 1e20, tiny: 1e-7, huge: 1e21 };
+  const tsCanon = canonicalJson(tricky);
+  const pyCanon = execFileSync(
+    "python3",
+    [
+      "-c",
+      `import sys; sys.path.insert(0, 'workers/python'); from metabreak_worker import canonical_json; print(canonical_json({'\\uE000': 1.0, '😀': 1e-6, 'big': 1e20, 'tiny': 1e-7, 'huge': 1e21}))`,
+    ],
+    { encoding: "utf8" }
+  ).trim();
+  assert.equal(tsCanon, pyCanon, `TS vs Python canonical_json diverged:\nTS: ${tsCanon}\nPY: ${pyCanon}`);
+
+  // P1-5: Gen-0 hunt seeds must all be distinct and non-zero
+  const gen0Seeds = new Set<number>();
+  for (let slot = 0; slot < 16; slot++) {
+    const seed = slot + 1;
+    const epSeed = mixSeed(seed, mixSeed(1, slot * 7919 + 104729));
+    assert.notEqual(epSeed, 0);
+    gen0Seeds.add(epSeed);
+  }
+  assert.equal(gen0Seeds.size, 16);
+
+  // P1-11: replayTrace rejects trace.v1 and trailing unconsumed decisions, and reproduces non_deterministic
+  const v1Trace = { schema_version: "trace.v1", decisions: [] } as unknown as TraceArtifact;
+  const v1Rep = await replayTrace(inferredWin, v1Trace);
+  assert.equal(v1Rep.reproduced, false);
+
+  const trailingWinTrace: TraceArtifact = {
+    schema_version: "trace.v2",
+    game: inferredWin.name,
+    adapter_path: "inline",
+    kind: "fastest_win",
+    seed: 1,
+    decisions: [
+      { actor: 0, key: "go" },
+      { actor: 0, key: "illegal_trailing" },
+    ],
+    message: "win with trailing decision",
+    steps: 1,
+    score: 10,
+    winners: [0],
+  };
+  const trailRep = await replayTrace(inferredWin, trailingWinTrace);
+  assert.equal(trailRep.reproduced, false, "trailing unconsumed decisions must fail replay");
+
+  // P1-12: verifyWorker rejects unknown mode
+  await assert.rejects(() => verifyWorker("echo hi", "bogus" as any), /Invalid verify-worker mode/);
 });
