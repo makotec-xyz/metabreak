@@ -2,6 +2,11 @@
   "name": "metabreak",
   "version": "0.1.0",
   "description": "Adversarial check, existence-proof hunting, and deterministic replay for 1..N player sequential strategy games.",
+  "homepage": "https://metabreak.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/makotec-xyz/metabreak.git"
+  },
   "license": "MIT",
   "type": "module",
   "bin": {

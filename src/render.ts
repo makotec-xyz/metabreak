@@ -288,7 +288,7 @@ export function renderBalanceCardHtml(report: CheckReport, outDir = ".metabreak"
 
     <footer class="footer">
       <span>Generated ${esc(report.generated_at)} · schema ${esc(report.schema_version)}</span>
-      <span>Need a shippable &lt;500 KB offline AI bot? <a href="https://metabreak.gg/studios#bot-waitlist">Join the waitlist</a> · Built by Makotec</span>
+      <span>Need a shippable &lt;500 KB offline AI bot? <a href="https://metabreak.dev/studios#bot-waitlist">Join the waitlist</a> · Built by Makotec</span>
     </footer>
   </main>
 </body>

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://metabreak.gg/schemas/check-report.v1.json",
+  "$id": "https://metabreak.dev/schemas/check-report.v1.json",
   "title": "Metabreak Check Report v1",
   "type": "object",
   "required": [

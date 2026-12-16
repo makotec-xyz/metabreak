@@ -567,3 +567,44 @@ test("Final 6 Astra Fixes: P0-1 winners mismatch, P1-2a null transcript, P1-7 2-
   ).trim();
   assert.equal(bigFloatTs, bigFloatPy, `>2^53 float mismatch: TS=${bigFloatTs} vs PY=${bigFloatPy}`);
 });
+
+test("Pure-C# .NET worker passes verify-worker (Protocol + Fixture) and JS<->C# differential parity", async () => {
+  const repoRoot = path.resolve(".");
+  const csproj = path.join(repoRoot, "workers/dotnet/MetabreakWorker.csproj");
+  const builtDll = path.join(repoRoot, "workers/dotnet/bin/Release/net8.0/MetabreakWorker.dll");
+
+  // Resolve dotnet SDK (system dotnet if SDK available, else mise dotnet@8)
+  let dotnetPrefix = "dotnet";
+  try {
+    const sdks = execFileSync("dotnet", ["--list-sdks"], { encoding: "utf8" }).trim();
+    if (!sdks) dotnetPrefix = "mise exec dotnet@8 -- dotnet";
+  } catch {
+    dotnetPrefix = "mise exec dotnet@8 -- dotnet";
+  }
+
+  if (!fs.existsSync(builtDll)) {
+    execFileSync("bash", ["-lc", `${dotnetPrefix} build "${csproj}" -c Release`], { encoding: "utf8" });
+  }
+
+  const cleanCmd = `${dotnetPrefix} "${builtDll}"`;
+  const buggyCmd = `${dotnetPrefix} "${builtDll}" --buggy`;
+
+  // 1. verify-worker both modes (protocol + Golden Mulberry32 + 25-game JS<->C# bit-exact parity)
+  const vw = await verifyWorker(cleanCmd, "both", nimSkew);
+  assert.equal(
+    vw.passed,
+    true,
+    `.NET verify-worker failed: ${JSON.stringify([...vw.protocol_checks, ...vw.fixture_checks], null, 2)}`
+  );
+
+  // 2. JS <-> Buggy C# parity catches and shrinks the injected pile-2 off-by-one bug!
+  const buggyWorker = await RemoteWorkerExecutor.connect({ command: buggyCmd });
+  try {
+    const par = await runParity(nimSkew, buggyWorker, { maxGames: 20, maxSteps: 60, seedStart: 1 });
+    assert.equal(par.passed, false, "expected parity to catch injected C# bug");
+    assert.ok(par.divergences.length > 0);
+    assert.ok(par.divergences[0].shrunk_steps <= par.divergences[0].original_steps);
+  } finally {
+    await buggyWorker.close();
+  }
+});

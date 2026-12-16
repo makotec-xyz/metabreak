@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install & Build TypeScript
+        run: npm ci && npm run typecheck && npm run build
+
+      - name: Build Pure-C# .NET Worker
+        run: dotnet build workers/dotnet/MetabreakWorker.csproj -c Release
+
+      - name: Run Full Test Suite (TS + Python + .NET)
+        run: npm test
+
+      - name: Certify Python Worker (Protocol + Fixture)
+        run: |
+          node dist/cli.js verify-worker \
+            --cmd "python3 workers/python/metabreak_worker.py workers/python/nim_fixture.py" \
+            --mode both --fixture examples/nim-skew.ts
+
+      - name: Certify .NET C# Worker (Protocol + Fixture)
+        run: |
+          node dist/cli.js verify-worker \
+            --cmd "dotnet run --project workers/dotnet/MetabreakWorker.csproj -c Release --no-build --" \
+            --mode both --fixture examples/nim-skew.ts

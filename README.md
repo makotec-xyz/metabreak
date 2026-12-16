@@ -2,14 +2,19 @@
 
 Zero-dependency adversarial **check**, **generational existence-proof hunting**, **strict semantic replay**, and **cross-runtime differential parity** for `1..N` player sequential strategy games (TypeScript / Node.js >= 22.6).
 
-## Architecture: Two Execution Planes, One Conformance Spec
+**Website:** [metabreak.dev](https://metabreak.dev)
 
-- **Plane 1 — Verification & Discovery (`EpisodeExecutor`, this repo):**
-  - TypeScript control plane owns 100% of CLI UX, generational `hunt`, trace shrinking, strictly binomial 95% Wilson CIs, `diff`, HTML/SVG Balance Cards, and differential parity.
-  - JS/TS adapters run **in-process** at native speed; external runtimes (Python stdlib today; pure-C# `.NET` and Godot 4 next) run as persistent single-file workers over **ephemeral loopback TCP + bounded UTF-8 NDJSON + env-var session nonce** with adaptive episode batching (`check: 32–256`, `hunt: 4–16`, `shrink/replay: 1`, `parity: 1–32`).
-- **Plane 2 — High-Throughput Multi-Seed RL (`VectorSimulator`, separate Python/C99 plane):**
-  - Uses **upstream `pufferlib` as a dependency — never forked or duplicated**.
-  - Shares only the canonical game spec, semantic action keys, and differential parity corpus with Plane 1.
+## Open-Core Architecture: Two Execution Planes, One Conformance Spec
+
+- **Plane 1 — Open-Source Verification & Discovery (MIT, this repo):**
+  - Free local CLI (`init`, `check`, `hunt`, `replay`, `diff`, `parity`, `verify-worker`), Dark Mako HTML/SVG Balance Cards, and drop-in GitHub Action (`action.yml`).
+  - **JS/TS** adapters run **in-process** at native speed; external runtimes run as persistent single-file Protocol v1 workers over **ephemeral loopback TCP + byte-bounded UTF-8 NDJSON + env-var session nonce**:
+    - **Python stdlib** (`workers/python/metabreak_worker.py`) — live-certified (`verify-worker --mode both`)
+    - **Pure-C# `.NET` 8** (`workers/dotnet/MetabreakWorker.cs`) — zero `UnityEngine` dependency, live-certified (`verify-worker --mode both`)
+    - **Godot 4 GDScript** (`workers/godot/metabreak_worker.gd`) — *experimental / unverified-binary* (pure `RefCounted` rules adapters)
+- **Plane 2 — Multi-Seed RL & Cloud Patch-CI (Separate studio tier):**
+  - High-throughput vectorized self-play uses **upstream `pufferlib` as a dependency — never forked or duplicated**.
+  - Shares the canonical game spec, semantic action keys, and differential parity corpus with Plane 1.
 
 ## Quickstart
 
@@ -31,10 +36,28 @@ node dist/cli.js verify-worker \
   --cmd "python3 workers/python/metabreak_worker.py workers/python/nim_fixture.py" \
   --mode both --fixture examples/nim-skew.ts
 
-# 5. Run JS <-> Python differential parity
+# 5. Build & certify the Pure-C# .NET worker (zero UnityEngine dependency)
+dotnet build workers/dotnet/MetabreakWorker.csproj -c Release
+node dist/cli.js verify-worker \
+  --cmd "dotnet workers/dotnet/bin/Release/net8.0/MetabreakWorker.dll" \
+  --mode both --fixture examples/nim-skew.ts
+
+# 6. Run JS <-> C# differential parity
 node dist/cli.js parity \
   --authoritative examples/nim-skew.ts \
-  --accelerator "cmd:python3 workers/python/metabreak_worker.py workers/python/nim_fixture.py"
+  --accelerator "cmd:dotnet workers/dotnet/bin/Release/net8.0/MetabreakWorker.dll"
+```
+
+## GitHub Action (Drop-In Patch CI)
+
+```yaml
+- uses: makotec-xyz/metabreak@main
+  with:
+    adapter: examples/broken-deckbuilder.ts
+    command: hunt
+    seconds: "5"
+    baseline-report: .metabreak/baseline.json
+    fail-on-regression: "true"
 ```
 
 ## Tiered Adapter Contract
@@ -56,11 +79,11 @@ export interface CoreAdapter<S = unknown, A = unknown> {
 ```
 
 ### PortableAdapter (optional overrides — required for cross-runtime `parity`)
-- `actionKey(state, action): string` — unique semantic action ID (default uses fail-closed recursively key-sorted canonical JSON; duplicates fail closed).
+- `actionKey(state, action): string` — unique semantic action ID (default uses fail-closed Unicode code-point-sorted canonical JSON; duplicates fail closed).
 - `canonicalState(state): unknown` — structured state containing all fields affecting future transitions/rewards.
 - `cycleKey(state): string` — optional state projection for loop detection.
-- `randomness: "deterministic" | "seeded" | "tape_driven"` — mandatory declaration for `metabreak parity`.
+- `randomness: "deterministic" | "seeded" | "tape_driven"` — mandatory declaration for `metabreak parity` (`tape_driven` fails closed until chance-tape exchange ships).
 
 ## License
 
-MIT — Built by Makotec ([metabreak.gg](https://metabreak.gg))
+MIT — Built by Makotec ([metabreak.dev](https://metabreak.dev))

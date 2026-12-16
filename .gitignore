@@ -4,5 +4,7 @@ dist/
 metabreak-out/
 __pycache__/
 *.pyc
+workers/dotnet/bin/
+workers/dotnet/obj/
 *.log
 .DS_Store

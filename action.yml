@@ -1,0 +1,100 @@
+name: "Metabreak Check + Hunt"
+description: "Run Metabreak invariant checks, generational exploit hunting, and optional balance regression diffing on your strategy game."
+author: "Makotec"
+branding:
+  icon: "shield"
+  color: "yellow"
+
+inputs:
+  adapter:
+    description: "Path to JS/TS adapter file (mutually exclusive with cmd)"
+    required: false
+    default: ""
+  cmd:
+    description: "Remote Protocol v1 worker command (e.g. 'python3 workers/python/metabreak_worker.py ...')"
+    required: false
+    default: ""
+  command:
+    description: "CLI subcommand to run: check | hunt"
+    required: false
+    default: "hunt"
+  games:
+    description: "Max games for check"
+    required: false
+    default: "300"
+  seconds:
+    description: "Time budget in seconds"
+    required: false
+    default: "5"
+  max-steps:
+    description: "Max steps per episode"
+    required: false
+    default: "150"
+  out:
+    description: "Output directory for report, traces, and Balance Cards"
+    required: false
+    default: ".metabreak"
+  baseline-report:
+    description: "Optional baseline check-report.v1.json path for metabreak diff"
+    required: false
+    default: ""
+  fail-on-regression:
+    description: "Fail the workflow if metabreak diff detects a regression (true | false)"
+    required: false
+    default: "true"
+
+outputs:
+  report-path:
+    description: "Path to generated check-report.v1.json"
+    value: "${{ inputs.out }}/check-report.v1.json"
+  card-svg-path:
+    description: "Path to generated balance-card.svg"
+    value: "${{ inputs.out }}/balance-card.svg"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Metabreak
+      shell: bash
+      run: |
+        set -euo pipefail
+        CLI="${{ github.action_path }}/dist/cli.js"
+        if [ ! -f "$CLI" ]; then
+          (cd "${{ github.action_path }}" && npm ci && npm run build)
+        fi
+
+        ARGS=("${{ inputs.command }}")
+        if [ -n "${{ inputs.cmd }}" ]; then
+          ARGS+=(--cmd "${{ inputs.cmd }}")
+        elif [ -n "${{ inputs.adapter }}" ]; then
+          ARGS+=("${{ inputs.adapter }}")
+        else
+          echo "::error::Provide either 'adapter' or 'cmd' input."
+          exit 1
+        fi
+        ARGS+=(--games "${{ inputs.games }}" --seconds "${{ inputs.seconds }}" --max-steps "${{ inputs.max-steps }}" --out "${{ inputs.out }}")
+
+        OUTPUT=$(node "$CLI" "${ARGS[@]}")
+        echo "$OUTPUT"
+
+        {
+          echo "### Metabreak (${{ inputs.command }})"
+          echo '```text'
+          echo "$OUTPUT"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ -n "${{ inputs.baseline-report }}" ]; then
+          DIFF_ARGS=(diff "${{ inputs.baseline-report }}" "${{ inputs.out }}/check-report.v1.json")
+          if [ "${{ inputs.fail-on-regression }}" = "true" ]; then
+            DIFF_ARGS+=(--fail-on-regression)
+          fi
+          DIFF_OUT=$(node "$CLI" "${DIFF_ARGS[@]}")
+          echo "$DIFF_OUT"
+          {
+            echo "#### Patch Regression Diff"
+            echo '```text'
+            echo "$DIFF_OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
