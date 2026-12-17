@@ -665,7 +665,7 @@ test("Kino Polish: `metabreak demo` works from any cwd and emits 1200x630 Direct
     assert.match(svg, /#f26457/);
     assert.match(svg, /BREAKS FOUND/);
     assert.match(svg, /Infinite cycle in 2 steps/);
-    assert.match(svg, /metabreak\.dev · npx metabreak demo/);
+    assert.match(svg, /metabreak\.dev · npx github:makotec-xyz\/metabreak demo/);
 
     const html = fs.readFileSync(path.join(outDir, "balance-card.html"), "utf8");
     assert.match(html, /#0b0e13/);

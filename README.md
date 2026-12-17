@@ -21,7 +21,7 @@ Zero-dependency adversarial **check**, **generational existence-proof hunting**,
 Try the zero-checkout bundled demo right now (runs `check` + `hunt` + `replay` and writes a `1200×630` Tactical Receipt SVG/HTML card):
 
 ```bash
-npx metabreak demo
+npx github:makotec-xyz/metabreak demo
 ```
 
 Or run locally from source:

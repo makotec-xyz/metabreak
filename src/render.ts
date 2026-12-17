@@ -42,7 +42,7 @@ function replayTargetFlag(adapterPath: string): string {
 
 export function primaryReproCommand(report: CheckReport, outDir = ".metabreak"): string {
   if (report.adapter_path === "builtin:demo") {
-    return "npx metabreak demo";
+    return "npx github:makotec-xyz/metabreak demo";
   }
   const target = replayTargetFlag(report.adapter_path);
   const firstFailure = report.failures[0];
@@ -225,7 +225,7 @@ export function renderBalanceCardSvg(report: CheckReport, outDir = ".metabreak")
     repro
   )}</text>
 
-  <text x="1144" y="547" text-anchor="end" fill="#8b97ab" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">metabreak.dev · npx metabreak demo</text>
+  <text x="1144" y="547" text-anchor="end" fill="#8b97ab" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">metabreak.dev · npx github:makotec-xyz/metabreak demo</text>
 </svg>
 `;
 }
@@ -408,13 +408,13 @@ export function renderBalanceCardHtml(report: CheckReport, outDir = ".metabreak"
     ${
       huntItems.length > 0
         ? huntItems.join("")
-        : `<div class="empty">Run <code>npx metabreak demo</code> or <code>metabreak hunt ${esc(report.adapter_path)}</code> to hunt fastest-win, max-score, and infinite-cycle traces.</div>`
+        : `<div class="empty">Run <code>npx github:makotec-xyz/metabreak demo</code> or <code>metabreak hunt ${esc(report.adapter_path)}</code> to hunt fastest-win, max-score, and infinite-cycle traces.</div>`
     }
 
     ${telemetrySectionHtml}
 
     <footer class="footer">
-      <span>metabreak.dev · npx metabreak demo · schema ${esc(report.schema_version)}</span>
+      <span>metabreak.dev · npx github:makotec-xyz/metabreak demo · schema ${esc(report.schema_version)}</span>
       <span>Need a shippable &lt;500 KiB offline AI bot? <a href="https://metabreak.dev/studios#waitlist">Join the waitlist</a> · Built by Makotec</span>
     </footer>
   </main>
