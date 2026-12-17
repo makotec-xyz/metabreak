@@ -676,3 +676,142 @@ test("Kino Polish: `metabreak demo` works from any cwd and emits 1200x630 Direct
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Strict --json on check & hunt + 3-state replay verdicts (REPRODUCED / RESOLVED / INCONCLUSIVE)", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metabreak-json-verdict-"));
+  const cliPath = path.resolve("dist", "cli.js");
+  try {
+    // 1. Strict --json on check (must parse as pure JSON with zero banner noise)
+    const checkStdout = execFileSync(
+      "node",
+      [cliPath, "check", path.resolve("examples/nim-skew.ts"), "--games", "20", "--out", path.join(tmpDir, "chk"), "--json"],
+      { encoding: "utf8" }
+    );
+    const checkJson = JSON.parse(checkStdout) as CheckReport;
+    assert.equal(checkJson.schema_version, "check-report.v1");
+    assert.equal(checkJson.summary.games_completed, 20);
+
+    // 2. Strict --json on hunt
+    const huntStdout = execFileSync(
+      "node",
+      [cliPath, "hunt", path.resolve("examples/broken-deckbuilder.ts"), "--games", "20", "--seconds", "0.5", "--out", path.join(tmpDir, "hnt"), "--json"],
+      { encoding: "utf8" }
+    );
+    const huntJson = JSON.parse(huntStdout) as CheckReport;
+    assert.equal(huntJson.schema_version, "check-report.v1");
+    assert.ok(huntJson.hunt?.cycle, "expected cycle in hunt --json");
+
+    // 3. 3-state replay verdicts: REPRODUCED, RESOLVED, INCONCLUSIVE
+    const cycleTrace: TraceArtifact = {
+      schema_version: "trace.v2",
+      game: brokenDeckbuilder.name,
+      adapter_path: "examples/broken-deckbuilder.ts",
+      kind: "cycle",
+      seed: 1,
+      decisions: [
+        { actor: 0, key: "spark_ritual" },
+        { actor: 0, key: "echo_crystal" },
+      ],
+      message: "cycle",
+      steps: 2,
+      cycle_start_step: 0,
+      cycle_end_step: 2,
+    };
+
+    const repRepro = await replayTrace(brokenDeckbuilder, cycleTrace);
+    assert.equal(repRepro.verdict, "REPRODUCED");
+    assert.equal(repRepro.reproduced, true);
+
+    // Patched adapter: echo_crystal now deals 1 dmg to boss, breaking the cycle -> RESOLVED!
+    const patchedDeck: PortableAdapter<any, any> = {
+      ...brokenDeckbuilder,
+      step(state, action) {
+        brokenDeckbuilder.step(state, action);
+        if (action === "echo_crystal") state.bossHp -= 1;
+      },
+    };
+    const repResolved = await replayTrace(patchedDeck, cycleTrace);
+    assert.equal(repResolved.verdict, "RESOLVED");
+    assert.equal(repResolved.reproduced, false);
+
+    // Broken/renamed key -> INCONCLUSIVE (must NEVER be RESOLVED!)
+    const badKeyTrace: TraceArtifact = {
+      ...cycleTrace,
+      decisions: [
+        { actor: 0, key: "spark_ritual" },
+        { actor: 0, key: "nonexistent_card" },
+      ],
+    };
+    const repInconc = await replayTrace(brokenDeckbuilder, badKeyTrace);
+    assert.equal(repInconc.verdict, "INCONCLUSIVE");
+    assert.equal(repInconc.reproduced, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Live stdio MCP server (`node dist/cli.js mcp`): initialize -> tools/list -> tools/call metabreak_demo", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metabreak-mcp-e2e-"));
+  const cliPath = path.resolve("dist", "cli.js");
+  const outDir = path.join(tmpDir, "mcp-demo");
+
+  try {
+    const requests = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "metabreak_demo", arguments: { out_dir: outDir } },
+      }),
+    ].join("\n") + "\n";
+
+    const stdout = execFileSync("node", [cliPath, "mcp"], {
+      input: requests,
+      encoding: "utf8",
+      cwd: tmpDir,
+    });
+
+    const lines = stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    assert.equal(lines.length, 3, `expected 3 clean JSON-RPC responses, got ${lines.length}`);
+
+    const rInit = JSON.parse(lines[0]) as { id: number; result: { serverInfo: { name: string } } };
+    assert.equal(rInit.id, 1);
+    assert.equal(rInit.result.serverInfo.name, "metabreak");
+
+    const rList = JSON.parse(lines[1]) as { id: number; result: { tools: Array<{ name: string }> } };
+    assert.equal(rList.id, 2);
+    const toolNames = rList.result.tools.map((t) => t.name).sort();
+    assert.deepEqual(toolNames, [
+      "metabreak_check",
+      "metabreak_demo",
+      "metabreak_diff",
+      "metabreak_hunt",
+      "metabreak_parity",
+      "metabreak_replay",
+    ]);
+
+    const rDemo = JSON.parse(lines[2]) as {
+      id: number;
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    assert.equal(rDemo.id, 3);
+    assert.equal(rDemo.result.isError, false);
+    const demoPayload = JSON.parse(rDemo.result.content[0].text) as {
+      hunt: { cycle: unknown; fastest_win: unknown };
+      demo_replay: { verdict: string; reproduced: boolean };
+    };
+    assert.ok(demoPayload.hunt.cycle);
+    assert.ok(demoPayload.hunt.fastest_win);
+    assert.equal(demoPayload.demo_replay.verdict, "REPRODUCED");
+    assert.equal(demoPayload.demo_replay.reproduced, true);
+    assert.ok(fs.existsSync(path.join(outDir, "balance-card.svg")));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

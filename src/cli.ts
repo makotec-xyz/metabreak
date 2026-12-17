@@ -11,6 +11,7 @@ import {
   RemoteWorkerExecutor,
 } from "./executor.js";
 import { runHunt } from "./hunt.js";
+import { runMcpServer } from "./mcp.js";
 import { runParity } from "./parity.js";
 import {
   countBreaksHunted,
@@ -29,6 +30,7 @@ function printHelp(): void {
 
 Usage:
   metabreak demo [--out DIR]                               Run bundled 1P deckbuilder demo (check + hunt + replay)
+  metabreak mcp                                            Start zero-dep local stdio MCP server (JSON-RPC 2.0)
   metabreak init [file]                                    Scaffold a starter 6-method game adapter (.ts)
   metabreak check <adapter | --cmd CMD> [options]          Run invariant, determinism & random-play telemetry checks
   metabreak hunt <adapter | --cmd CMD> [options]           Generational hunt (fastest_win, max_score, cycle, coverage)
@@ -206,6 +208,11 @@ async function main(): Promise<void> {
   const cmd = argv[0];
   const { positional, flags } = parseArgs(argv.slice(1));
 
+  if (cmd === "mcp") {
+    await runMcpServer();
+    return;
+  }
+
   if (cmd === "demo") {
     const outDir = typeof flags.out === "string" ? flags.out : ".metabreak-demo";
     const executor = new LocalEpisodeExecutor(demoDeckbuilderAdapter);
@@ -223,24 +230,35 @@ async function main(): Promise<void> {
         seedStart: 1,
       });
       writeReportArtifacts(report, outDir);
-      console.log(renderTerminalSummary(report, outDir));
 
-      // Automatically replay the hunted cycle (or fastest_win) to REPRODUCED!
       const targetFinding = report.hunt.cycle ?? report.hunt.fastest_win;
+      let replayRes = null;
       if (targetFinding) {
         const tracePath = path.join(outDir, targetFinding.trace_file);
         const trace = JSON.parse(fs.readFileSync(tracePath, "utf8")) as TraceArtifact;
-        const rep = await replayTrace(executor, trace);
-        console.log("");
-        console.log(`DEMO REPLAY · [${trace.kind}] seed=${trace.seed}`);
-        console.log(`  status: ${rep.reproduced ? "REPRODUCED" : "NOT REPRODUCED"} — ${rep.reason}`);
-        for (const step of rep.transcript) {
-          if (step.chosen_key !== undefined) {
-            console.log(`    #${String(step.step).padStart(2, "0")} seat=${step.actor} key=${step.chosen_key}`);
+        replayRes = await replayTrace(executor, trace);
+      }
+
+      if (flags.json) {
+        console.log(JSON.stringify({ report, demo_replay: replayRes }, null, 2));
+      } else {
+        console.log(renderTerminalSummary(report, outDir));
+        if (targetFinding && replayRes) {
+          console.log("");
+          console.log(`DEMO REPLAY · [${targetFinding.kind}] seed=${targetFinding.seed}`);
+          console.log(`  status: ${replayRes.verdict} — ${replayRes.reason}`);
+          for (const step of replayRes.transcript) {
+            if (step.chosen_key !== undefined) {
+              console.log(
+                `    #${String(step.step).padStart(2, "0")} seat=${step.actor} key=${step.chosen_key}`
+              );
+            }
           }
         }
+        console.log(
+          `\nOpen ${outDir}/balance-card.svg or ${outDir}/balance-card.html to inspect the Tactical Receipt.`
+        );
       }
-      console.log(`\nOpen ${outDir}/balance-card.svg or ${outDir}/balance-card.html to inspect the Tactical Receipt.`);
     } finally {
       await executor.close();
     }
@@ -274,7 +292,11 @@ async function main(): Promise<void> {
         seedStart: Math.floor(numFlag(flags, "seed", 1)),
       });
       writeReportArtifacts(report, outDir);
-      console.log(renderTerminalSummary(report, outDir));
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(renderTerminalSummary(report, outDir));
+      }
     } finally {
       await executor.close();
     }
@@ -311,7 +333,11 @@ async function main(): Promise<void> {
         multiplayerMode,
       });
       writeReportArtifacts(report, outDir);
-      console.log(renderTerminalSummary(report, outDir));
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(renderTerminalSummary(report, outDir));
+      }
     } finally {
       await executor.close();
     }
@@ -345,7 +371,7 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(res, null, 2));
       } else {
         console.log(`METABREAK REPLAY · ${raw.game} [${raw.kind}] seed=${raw.seed}`);
-        console.log(`  status: ${res.reproduced ? "REPRODUCED" : "NOT REPRODUCED"} — ${res.reason}`);
+        console.log(`  status: ${res.verdict} — ${res.reason}`);
         console.log(`  init state: ${res.initialCanonicalState}`);
         for (const step of res.transcript) {
           if (step.chosen_key !== undefined) {

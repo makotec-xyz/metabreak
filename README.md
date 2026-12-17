@@ -59,6 +59,21 @@ node dist/cli.js parity \
   --accelerator "cmd:dotnet workers/dotnet/bin/Release/net8.0/MetabreakWorker.dll"
 ```
 
+## Install as an MCP (Claude Code / Cursor / Codex / Antigravity)
+
+Add Metabreak as a zero-dependency local stdio MCP server (`metabreak_demo`, `metabreak_check`, `metabreak_hunt`, `metabreak_replay`, `metabreak_diff`, `metabreak_parity`):
+
+```json
+{
+  "mcpServers": {
+    "metabreak": {
+      "command": "npx",
+      "args": ["-y", "github:makotec-xyz/metabreak", "mcp"]
+    }
+  }
+}
+```
+
 ## GitHub Action (Drop-In Patch CI)
 
 ```yaml

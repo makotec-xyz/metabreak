@@ -6,6 +6,7 @@ export * from "./diff.js";
 export * from "./episode.js";
 export * from "./executor.js";
 export * from "./hunt.js";
+export * from "./mcp.js";
 export * from "./parity.js";
 export * from "./protocol.js";
 export * from "./render.js";
