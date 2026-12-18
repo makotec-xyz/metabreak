@@ -815,3 +815,124 @@ test("Live stdio MCP server (`node dist/cli.js mcp`): initialize -> tools/list -
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Dogfooding polish: --json stdout isolation, RealDate generated_at, max_score drift -> INCONCLUSIVE, hunt_seconds", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "metabreak-dogfood-fixes-"));
+  const cliPath = path.resolve("dist", "cli.js");
+  const noisyAdapterPath = path.join(tmpDir, "noisy-frozen-clock.mjs");
+
+  // Adapter that (1) overrides globalThis.Date to year 2000, (2) spams console.log & process.stdout.write,
+  // and (3) omits actionCatalog() to trigger the 1-line hint on non-JSON output.
+  const adapterCode = `
+const OrigDate = globalThis.Date;
+const FIXED_MS = OrigDate.UTC(2000, 0, 1, 0, 0, 0);
+globalThis.Date = class FrozenDate extends OrigDate {
+  constructor(...args) {
+    super(...(args.length === 0 ? [FIXED_MS] : args));
+  }
+  static now() { return FIXED_MS; }
+};
+
+export default {
+  name: "NoisyFrozenClock",
+  players: 1,
+  reset(seed) {
+    console.log("NOISY_CONSOLE_LOG seed=" + seed);
+    process.stdout.write("NOISY_STDOUT_WRITE\\n");
+    return { t: 0, score: 0 };
+  },
+  actor(s) { return s.t >= 2 ? null : 0; },
+  legal() { return ["inc", "boost"]; },
+  step(s, a) {
+    console.log("STEP_NOISE " + a);
+    s.t += 1;
+    s.score += a === "boost" ? 10 : 1;
+  },
+  outcome(s) {
+    return s.t >= 2 ? { scores: [s.score], winners: [0] } : null;
+  },
+  fingerprint(s) { return s.t + ":" + s.score; },
+};
+`;
+
+  try {
+    fs.writeFileSync(noisyAdapterPath, adapterCode, "utf8");
+
+    // 1 & 2. check --json: stdout must be pure JSON despite console.log + process.stdout.write,
+    // and generated_at must reflect real wall-clock year (>= 2026), NOT frozen year 2000.
+    const checkStdout = execFileSync(
+      "node",
+      [cliPath, "check", noisyAdapterPath, "--games", "5", "--out", path.join(tmpDir, "chk"), "--json"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    );
+    const checkJson = JSON.parse(checkStdout) as CheckReport;
+    assert.equal(checkJson.schema_version, "check-report.v1");
+    assert.equal(checkJson.game, "NoisyFrozenClock");
+    const checkYear = new Date(checkJson.generated_at).getUTCFullYear();
+    assert.ok(checkYear >= 2026, `expected real generated_at year >= 2026, got ${checkJson.generated_at}`);
+
+    // 1 & 4. hunt --json: stdout is pure JSON, generated_at is real, and budget.hunt_seconds is recorded.
+    const huntStdout = execFileSync(
+      "node",
+      [cliPath, "hunt", noisyAdapterPath, "--games", "5", "--seconds", "0.4", "--out", path.join(tmpDir, "hnt"), "--json"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    );
+    const huntJson = JSON.parse(huntStdout) as CheckReport;
+    assert.equal(huntJson.budget.hunt_seconds, 0.4);
+    assert.ok(new Date(huntJson.generated_at).getUTCFullYear() >= 2026);
+
+    // 4b. Non-JSON hunt output prints the 1-line actionCatalog() hint when actionCatalog is omitted.
+    const huntText = execFileSync(
+      "node",
+      [cliPath, "hunt", noisyAdapterPath, "--games", "5", "--seconds", "0.2", "--out", path.join(tmpDir, "hnt2")],
+      { encoding: "utf8" }
+    );
+    assert.match(huntText, /actionCatalog\(\)/);
+
+    // 3. replayTrace on max_score trace with score drift (same terminal outcome class, different score)
+    // MUST return INCONCLUSIVE, never RESOLVED.
+    const driftedScoreAdapter: CoreAdapter<{ t: number }, string> = {
+      name: "DriftedScoreGame",
+      players: 1,
+      reset: () => ({ t: 0 }),
+      actor: (s) => (s.t >= 2 ? null : 0),
+      legal: () => ["play"],
+      actionKey: (_s, a) => a,
+      step: (s) => { s.t += 1; },
+      outcome: (s) => (s.t >= 2 ? { scores: [8136], winners: [0] } : null),
+      fingerprint: (s) => `t=${s.t}`,
+    };
+
+    const maxScoreTrace: TraceArtifact = {
+      schema_version: "trace.v2",
+      game: "DriftedScoreGame",
+      adapter_path: "inline",
+      kind: "max_score",
+      seed: 1,
+      decisions: [
+        { actor: 0, key: "play" },
+        { actor: 0, key: "play" },
+      ],
+      message: "max score 8178",
+      steps: 2,
+      score: 8178,
+      winners: [0],
+    };
+
+    const repDrift = await replayTrace(driftedScoreAdapter, maxScoreTrace);
+    assert.equal(repDrift.reproduced, false);
+    assert.equal(repDrift.verdict, "INCONCLUSIVE", `expected INCONCLUSIVE on score drift, got ${repDrift.verdict}`);
+    assert.match(repDrift.reason, /Score drift/i);
+
+    // Whereas if the patched adapter no longer wins (outcome class changed: winners: []), it IS RESOLVED.
+    const fixedScoreAdapter: CoreAdapter<{ t: number }, string> = {
+      ...driftedScoreAdapter,
+      outcome: (s) => (s.t >= 2 ? { scores: [8136], winners: [] } : null),
+    };
+    const repFixed = await replayTrace(fixedScoreAdapter, maxScoreTrace);
+    assert.equal(repFixed.reproduced, false);
+    assert.equal(repFixed.verdict, "RESOLVED");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

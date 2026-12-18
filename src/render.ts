@@ -470,6 +470,11 @@ export function renderTerminalSummary(report: CheckReport, outDir: string): stri
       lines.push(`    - [max_score:${m.mode ?? "solo"}] ${m.message}`);
       lines.push(`      repro: metabreak replay ${outDir}/${m.trace_file} ${target}`);
     }
+    if (report.hunt.action_coverage?.never_offered_from_catalog === null) {
+      lines.push(
+        "    hint: implement actionCatalog() on your adapter to detect unreachable/dead actions."
+      );
+    }
   }
 
   lines.push(`  seat telemetry (${report.telemetry_disclaimer}):`);

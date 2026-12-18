@@ -208,6 +208,19 @@ async function main(): Promise<void> {
   const cmd = argv[0];
   const { positional, flags } = parseArgs(argv.slice(1));
 
+  // Isolate stdout from user adapter console.log / process.stdout.write whenever --json is set!
+  const rawStdoutWrite = process.stdout.write.bind(process.stdout);
+  if (flags.json && cmd !== "mcp") {
+    const redirectToStderr = (chunk: string | Uint8Array): boolean => process.stderr.write(chunk);
+    process.stdout.write = redirectToStderr as typeof process.stdout.write;
+    console.log = (...items: unknown[]) => {
+      process.stderr.write(items.map(String).join(" ") + "\n");
+    };
+  }
+  const writeJson = (obj: unknown): void => {
+    rawStdoutWrite(JSON.stringify(obj, null, 2) + "\n");
+  };
+
   if (cmd === "mcp") {
     await runMcpServer();
     return;
@@ -240,7 +253,7 @@ async function main(): Promise<void> {
       }
 
       if (flags.json) {
-        console.log(JSON.stringify({ report, demo_replay: replayRes }, null, 2));
+        writeJson({ report, demo_replay: replayRes });
       } else {
         console.log(renderTerminalSummary(report, outDir));
         if (targetFinding && replayRes) {
@@ -293,7 +306,7 @@ async function main(): Promise<void> {
       });
       writeReportArtifacts(report, outDir);
       if (flags.json) {
-        console.log(JSON.stringify(report, null, 2));
+        writeJson(report);
       } else {
         console.log(renderTerminalSummary(report, outDir));
       }
@@ -326,6 +339,7 @@ async function main(): Promise<void> {
         maxSteps,
         seedStart,
       });
+      report.budget.hunt_seconds = seconds;
       report.hunt = await runHunt(executor, {
         maxSeconds: seconds,
         maxSteps,
@@ -334,7 +348,7 @@ async function main(): Promise<void> {
       });
       writeReportArtifacts(report, outDir);
       if (flags.json) {
-        console.log(JSON.stringify(report, null, 2));
+        writeJson(report);
       } else {
         console.log(renderTerminalSummary(report, outDir));
       }
@@ -368,7 +382,7 @@ async function main(): Promise<void> {
     try {
       const res = await replayTrace(executor, raw);
       if (flags.json) {
-        console.log(JSON.stringify(res, null, 2));
+        writeJson(res);
       } else {
         console.log(`METABREAK REPLAY · ${raw.game} [${raw.kind}] seed=${raw.seed}`);
         console.log(`  status: ${res.verdict} — ${res.reason}`);
@@ -405,7 +419,7 @@ async function main(): Promise<void> {
     const head = JSON.parse(fs.readFileSync(path.resolve(headPath), "utf8")) as CheckReport;
     const d = diffReports(base, head);
     if (flags.json) {
-      console.log(JSON.stringify(d, null, 2));
+      writeJson(d);
     } else {
       console.log(renderDiffSummary(d));
     }
@@ -432,7 +446,7 @@ async function main(): Promise<void> {
         seedStart: Math.floor(numFlag(flags, "seed", 1)),
       });
       if (flags.json) {
-        console.log(JSON.stringify(report, null, 2));
+        writeJson(report);
       } else {
         console.log(renderParitySummary(report));
       }
@@ -463,7 +477,7 @@ async function main(): Promise<void> {
     }
     const report = await verifyWorker(workerCmd, mode, refFixture);
     if (flags.json) {
-      console.log(JSON.stringify(report, null, 2));
+      writeJson(report);
     } else {
       console.log(renderVerifyWorkerSummary(report));
     }

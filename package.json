@@ -28,6 +28,7 @@
     "workers/dotnet/*.cs",
     "workers/godot/*.gd",
     "examples/*.ts",
+    "docs/*.md",
     "action.yml",
     "README.md",
     "LICENSE"

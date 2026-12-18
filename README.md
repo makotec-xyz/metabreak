@@ -108,7 +108,10 @@ export interface CoreAdapter<S = unknown, A = unknown> {
 - `actionKey(state, action): string` — unique semantic action ID (default uses fail-closed Unicode code-point-sorted canonical JSON; duplicates fail closed).
 - `canonicalState(state): unknown` — structured state containing all fields affecting future transitions/rewards.
 - `cycleKey(state): string` — optional state projection for loop detection.
+- `actionCatalog(): readonly string[]` — optional full catalog of action keys so `hunt` reports unreachable/dead actions.
 - `randomness: "deterministic" | "seeded" | "tape_driven"` — mandatory declaration for `metabreak parity` (`tape_driven` fails closed until chance-tape exchange ships).
+
+Wrapping a browser/Canvas/DOM game? See [`docs/browser-shim.md`](docs/browser-shim.md).
 
 ## License
 

@@ -151,6 +151,7 @@ export interface CheckReport {
   budget: {
     max_games: number;
     max_seconds: number;
+    hunt_seconds?: number;
     max_steps: number;
     seed_start: number;
   };

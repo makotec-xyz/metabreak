@@ -221,6 +221,12 @@ export async function replayTrace(
             `Fastest win reproduced in ${res.steps} steps (score=${res.outcome.scores[0]}).`
           );
         }
+        if (won && stepOk && !scoreOk) {
+          return makeResult(
+            "INCONCLUSIVE",
+            `Score drift detected: trace still wins in ${res.steps} steps, but score drifted from ${trace.score} to ${res.outcome.scores[0]}.`
+          );
+        }
         return makeResult(
           "RESOLVED",
           `Trace no longer achieves the recorded fastest win (won=${won}, steps=${res.steps}/${trace.steps}, score=${res.outcome.scores[0]}/${trace.score}).`
@@ -256,9 +262,20 @@ export async function replayTrace(
             `Max score reproduced: ${res.outcome.scores[0]} in ${res.steps} steps.`
           );
         }
+        const sameOutcomeClass =
+          trace.winners === undefined ||
+          JSON.stringify(res.winners) === JSON.stringify(trace.winners);
+        if (sameOutcomeClass) {
+          return makeResult(
+            "INCONCLUSIVE",
+            `Score drift detected: terminal outcome class matched (${JSON.stringify(
+              res.winners
+            )}), but score drifted from ${trace.score} to ${res.outcome.scores[0]} in ${res.steps} steps.`
+          );
+        }
         return makeResult(
           "RESOLVED",
-          `Score changed from ${trace.score} to ${res.outcome.scores[0]} in ${res.steps} steps.`
+          `Outcome class and score changed (${trace.score} → ${res.outcome.scores[0]}) in ${res.steps} steps.`
         );
       }
       if (res.status === "failure") {

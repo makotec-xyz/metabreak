@@ -3,6 +3,7 @@ import { type EpisodeExecutor, LocalEpisodeExecutor } from "./executor.js";
 import { type EpisodeExecutionResult, ProtocolError, type StepEvidence } from "./protocol.js";
 import { mixSeed } from "./rng.js";
 import { round2 } from "./stats.js";
+import { realNowIso } from "./time.js";
 
 const SUPPORTED_PARITY_RANDOMNESS = new Set<RandomnessMode>(["deterministic", "seeded"]);
 
@@ -465,7 +466,7 @@ export async function runParity(
 
     return {
       schema_version: "parity-report.v1",
-      generated_at: new Date().toISOString(),
+      generated_at: realNowIso(),
       authoritative_game: authCaps.name,
       accelerator_game: accelCaps.name,
       players: authCaps.players,

@@ -28,6 +28,7 @@
       "properties": {
         "max_games": { "type": "integer", "minimum": 1 },
         "max_seconds": { "type": "number", "exclusiveMinimum": 0 },
+        "hunt_seconds": { "type": "number", "exclusiveMinimum": 0 },
         "max_steps": { "type": "integer", "minimum": 1 },
         "seed_start": { "type": "integer" }
       }

@@ -10,6 +10,7 @@ import { type EpisodeExecutor, LocalEpisodeExecutor } from "./executor.js";
 import { type EpisodeExecutionResult, type EpisodeRequest, ProtocolError } from "./protocol.js";
 import { mixSeed } from "./rng.js";
 import { mean, percentile, round2, round4, wilson95 } from "./stats.js";
+import { realNowIso } from "./time.js";
 
 export interface CheckOptions {
   adapterPath: string;
@@ -435,7 +436,7 @@ export async function runCheck(
 
   return {
     schema_version: "check-report.v1",
-    generated_at: new Date().toISOString(),
+    generated_at: realNowIso(),
     game: caps.name,
     adapter_path: options.adapterPath,
     players: caps.players,
