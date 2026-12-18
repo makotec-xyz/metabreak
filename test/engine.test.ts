@@ -924,6 +924,20 @@ export default {
     assert.equal(repDrift.verdict, "INCONCLUSIVE", `expected INCONCLUSIVE on score drift, got ${repDrift.verdict}`);
     assert.match(repDrift.reason, /Score drift/i);
 
+    // Order-insensitive tied winners [0,1] vs [1,0] with drifted score MUST also be INCONCLUSIVE (not RESOLVED).
+    const tiedOrderAdapter: CoreAdapter<{ t: number }, string> = {
+      ...driftedScoreAdapter,
+      players: 2,
+      outcome: (s) => (s.t >= 2 ? { scores: [4, 4], winners: [1, 0] } : null),
+    };
+    const repTiedDrift = await replayTrace(tiedOrderAdapter, {
+      ...maxScoreTrace,
+      score: 5,
+      winners: [0, 1],
+    });
+    assert.equal(repTiedDrift.reproduced, false);
+    assert.equal(repTiedDrift.verdict, "INCONCLUSIVE");
+
     // Whereas if the patched adapter no longer wins (outcome class changed: winners: []), it IS RESOLVED.
     const fixedScoreAdapter: CoreAdapter<{ t: number }, string> = {
       ...driftedScoreAdapter,

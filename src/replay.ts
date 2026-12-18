@@ -264,7 +264,8 @@ export async function replayTrace(
         }
         const sameOutcomeClass =
           trace.winners === undefined ||
-          JSON.stringify(res.winners) === JSON.stringify(trace.winners);
+          JSON.stringify([...res.winners].sort((a, b) => a - b)) ===
+            JSON.stringify([...trace.winners].sort((a, b) => a - b));
         if (sameOutcomeClass) {
           return makeResult(
             "INCONCLUSIVE",
